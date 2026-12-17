@@ -1,13 +1,14 @@
 #!/bin/zsh
-# Builds "build/Focus Timer.app".
+# Builds "build/Focus Timer.app". Extra arguments go to swift build,
+# e.g. ./build.sh --arch arm64 --arch x86_64 for a universal app.
 set -euo pipefail
 cd "${0:A:h}"
 
-swift build -c release --product FocusTimer
+swift build -c release --product FocusTimer "$@"
 app="build/Focus Timer.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$(swift build -c release --show-bin-path)/FocusTimer" "$app/Contents/MacOS/"
+cp "$(swift build -c release "$@" --show-bin-path)/FocusTimer" "$app/Contents/MacOS/"
 
 icons="$(mktemp -d)/AppIcon.iconset"
 mkdir "$icons"
