@@ -35,3 +35,7 @@ swift test
 | `Focus timer.html` | The web page this app grew from. The parity tests run its code, so keep it here. |
 
 Data is stored in `~/Library/Application Support/FocusTimer/data.json`. Set `FOCUS_TIMER_HOME` to use another folder while testing.
+
+## License
+
+[MIT](LICENSE)
