@@ -116,4 +116,10 @@ final class ParityTests: XCTestCase {
         XCTAssertEqual(js.evaluateScript("D.last")!.toDouble(), d.last!.timeIntervalSince1970 * 1000)
         XCTAssertEqual(js.evaluateScript("prof().name")!.toString(), "dworkmode")
     }
+
+    func testPageTurnsUntrustedProfileIDsIntoUniqueNumbers() throws {
+        let js = try page()
+        js.evaluateScript(#"var d={profs:[{id:'1"><img src=x onerror=alert(1)>'},{id:'2'},{id:2},{id:null},{id:7}]};fixIds(d);"#)
+        XCTAssertEqual(js.evaluateScript("JSON.stringify(d.profs.map(p=>p.id))")!.toString(), "[8,2,9,10,7]")
+    }
 }

@@ -317,9 +317,14 @@ function migrate(){
   d.migrated=true;
   return d;
 }
+// Saved and imported data is untrusted: ids must be unique whole numbers.
+function fixIds(d){const seen=new Set();let top=0;
+  for(const p of d.profs){const n=Number(p.id);p.id=Number.isSafeInteger(n)&&n>0&&!seen.has(n)?n:null;if(p.id){seen.add(n);top=Math.max(top,n);}}
+  for(const p of d.profs)if(!p.id)p.id=++top;}
 try{D=JSON.parse(localStorage.getItem(K2));}catch(e){D=null;}
 if(!D||D.v!==2)D=migrate();
 if(!Array.isArray(D.profs)||!D.profs.length)D.profs=[mkProf(1,'dworkmode')];
+fixIds(D);
 applyCfg();
 if(!D.profs.some(p=>p.id==D.pid))D.pid=D.profs[0].id;
 if(!D.days||typeof D.days!='object')D.days={};
@@ -593,7 +598,7 @@ function drawNext(){
 
 const psum=p=>`${p.focus}+${p.brk} · ${p.sess.length} ${p.sess.length==1?'session':'sessions'}`;
 function drawSide(){
-  $('plist').innerHTML=D.profs.map(p=>`<li class="${p.id==D.pid?'on':''}"><button type="button" class="pn" data-pp="${p.id}" aria-current="${p.id==D.pid}"><b>${esc(p.name)}</b><small>${esc(psum(p))}</small></button></li>`).join('');
+  $('plist').innerHTML=D.profs.map(p=>`<li class="${p.id==D.pid?'on':''}"><button type="button" class="pn" data-pp="${esc(p.id)}" aria-current="${p.id==D.pid}"><b>${esc(p.name)}</b><small>${esc(psum(p))}</small></button></li>`).join('');
   lockSide();
 }
 function lockSide(){
@@ -686,7 +691,7 @@ $('exp').addEventListener('click',async()=>{
   try{await navigator.clipboard.writeText(txt);msg.textContent='Saving a file is not available here, so the data was copied to the clipboard.';}catch(e){msg.textContent='Export is not available in this view.';}
 });
 $('impb').addEventListener('click',()=>$('imp').click());
-$('imp').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;try{const v=JSON.parse(await f.text());if(!v||v.v!==2||!Array.isArray(v.profs))throw 0;D=v;applyCfg();if(!D.profs.some(p=>p.id==D.pid))D.pid=D.profs[0].id;D.on=false;D.lend=null;D.repay=null;D.last=now();SV++;save();$('impmsg').textContent='Imported.';drawSide();drawSched();drawStats();drawTL(now());tick();}catch(x){$('impmsg').textContent='That file is not a Focus export.';}e.target.value='';});
+$('imp').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;try{const v=JSON.parse(await f.text());if(!v||v.v!==2||!Array.isArray(v.profs)||!v.profs.length)throw 0;fixIds(v);D=v;applyCfg();if(!D.profs.some(p=>p.id==D.pid))D.pid=D.profs[0].id;D.on=false;D.lend=null;D.repay=null;D.last=now();SV++;save();$('impmsg').textContent='Imported.';drawSide();drawSched();drawStats();drawTL(now());tick();}catch(x){$('impmsg').textContent='That file is not a Focus export.';}e.target.value='';});
 addEventListener('pagehide',save);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)save();else tick();});
 
