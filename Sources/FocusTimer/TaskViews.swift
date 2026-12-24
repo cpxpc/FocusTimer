@@ -244,8 +244,10 @@ private struct TaskSummary: View {
 }
 
 /// Adds a task, or parks what came up while a session runs.
-private struct TaskEntry: View {
+struct TaskEntry: View {
     @Environment(AppModel.self) private var model
+    /// Set in the panel over other apps: closes it, with a message if something was done.
+    var quick: ((String?) -> Void)?
     @State private var text = ""
     /// Minutes chosen with the arrow keys.
     @State private var chosen: Int?
@@ -261,6 +263,8 @@ private struct TaskEntry: View {
                 HStack(spacing: 8) {
                     TaskField(text: $text, prompt: live ? "Something came up?" : "What needs doing?") {
                         add(typed.name, chosen ?? typed.minutes, live)
+                    } now: {
+                        doNow(typed.name, chosen ?? typed.minutes)
                     } step: { up in
                         // Steps of five: 12 goes to 15 or 10.
                         chosen = up ? min(180, (minutes / 5 + 1) * 5) : max(1, ((minutes + 4) / 5 - 1) * 5)
@@ -270,8 +274,12 @@ private struct TaskEntry: View {
                 }
                 .padding(.horizontal, 12).frame(height: 34)
                 .background(Color.ink.opacity(0.05), in: .rect(cornerRadius: 8))
-                let message = !live && e.sessionFull ? "This session is full. New tasks go to Later." : note
-                if !message.isEmpty { Text(message).font(.system(size: 12)).foregroundStyle(Color.quiet) }
+                let message = !live && e.sessionFull ? "This session is full. New tasks go to Later."
+                    : live && (quick != nil || !typed.name.isEmpty) ? hint : quick != nil ? "Return adds it" : note
+                if !message.isEmpty {
+                    Text(message).font(.system(size: 12)).foregroundStyle(Color.quiet)
+                        .lineLimit(2).multilineTextAlignment(.center)
+                }
             }
             .onChange(of: text) { old, new in
                 if parseTask(old).minutes != parseTask(new).minutes || new.isEmpty { chosen = nil }
@@ -281,17 +289,39 @@ private struct TaskEntry: View {
         }
     }
 
+    /// What each key would do, before it is pressed.
+    private var hint: String {
+        let e = model.engine
+        guard e.canDoNow else { return "Return parks it" }
+        return "Return parks it. ⌘Return does it now" + (e.displaced.map { ", and \($0.name) moves to Later." } ?? ".")
+    }
+
+    private func doNow(_ name: String, _ minutes: Int?) {
+        guard !name.isEmpty, model.engine.canDoNow else { return }
+        let back = model.tasks.task
+        model.doNow(name, minutes: minutes)
+        text = ""
+        chosen = nil
+        quick?("Now: \(name)." + (back.map { " Then back to \($0)." } ?? ""))
+    }
+
     private func add(_ name: String, _ minutes: Int?, _ live: Bool) {
         if name.isEmpty {
+            if let quick { return quick(nil) }
             if model.tasks.state == .plan { model.startSession() }
             return
         }
+        var message = ""
         if live {
             model.parkNew(name, minutes: minutes)
-            note = "Parked." + (model.tasks.task.map { " Back to \($0)." } ?? "")
+            message = "Parked." + (model.tasks.task.map { " Back to \($0)." } ?? "")
         } else {
+            let full = model.engine.sessionFull
             model.addTask(name, minutes: minutes)
+            if quick != nil { message = full ? "Added to Later." : "Added to your next session." }
         }
+        note = message
+        quick?(message)
         text = ""
         chosen = nil
     }
@@ -304,6 +334,8 @@ struct TaskField: NSViewRepresentable {
     @Binding var text: String
     let prompt: String
     let submit: () -> Void
+    /// Command-Return.
+    let now: () -> Void
     let step: (_ up: Bool) -> Void
 
     static func find(in view: NSView?) -> NSTextField? {
@@ -315,7 +347,8 @@ struct TaskField: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSTextField {
-        let f = NSTextField()
+        let f = Field()
+        f.now = { [weak c = context.coordinator] in c?.parent.now() }
         f.identifier = Self.id
         f.isBordered = false
         f.drawsBackground = false
@@ -338,6 +371,19 @@ struct TaskField: NSViewRepresentable {
         if !composing, f.stringValue != text { f.stringValue = text }
     }
 
+    /// Command-Return never reaches the delegate, so the field takes it itself.
+    private final class Field: NSTextField {
+        var now: () -> Void = {}
+
+        override func performKeyEquivalent(with e: NSEvent) -> Bool {
+            let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard let editor = currentEditor() as? NSTextView, !editor.hasMarkedText(),
+                  mods == .command, e.keyCode == 36 || e.keyCode == 76 else { return super.performKeyEquivalent(with: e) }
+            now()
+            return true
+        }
+    }
+
     @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: TaskField
         init(_ parent: TaskField) { self.parent = parent }
@@ -348,12 +394,16 @@ struct TaskField: NSViewRepresentable {
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
-            guard !textView.hasMarkedText() else { return false }
+            let ours = [#selector(NSResponder.insertNewline(_:)), #selector(NSResponder.moveUp(_:)),
+                        #selector(NSResponder.moveDown(_:)), #selector(NSResponder.cancelOperation(_:))]
+            // Swallowed while composing: left to the field, Return would end the composition.
+            if textView.hasMarkedText() { return ours.contains(command) }
             switch command {
             case #selector(NSResponder.insertNewline(_:)): parent.submit()
             case #selector(NSResponder.moveUp(_:)): parent.step(true)
             case #selector(NSResponder.moveDown(_:)): parent.step(false)
-            case #selector(NSResponder.cancelOperation(_:)): control.window?.makeFirstResponder(nil)
+            case #selector(NSResponder.cancelOperation(_:)): 
+                if let panel = control.window as? QuickPanel { panel.cancelOperation(nil) } else { control.window?.makeFirstResponder(nil) }
             default: return false
             }
             return true

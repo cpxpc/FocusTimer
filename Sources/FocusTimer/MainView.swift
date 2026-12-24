@@ -75,6 +75,16 @@ struct SettingsView: View {
                 stepper("Park a task after", \.over, 1...60, "min over")
             }
             Section {
+                let set = model.taskSettings
+                LabeledContent("Something came up") { ShortcutButton(shortcut: shortcut(\.cameUp), other: set.done) }
+                LabeledContent("Done, during a session") { ShortcutButton(shortcut: shortcut(\.done), other: set.cameUp) }
+            } header: {
+                Text("Shortcuts in every app")
+            } footer: {
+                Text(model.shortcutProblem ?? "If another app uses the same keys, choose different ones here.")
+                    .foregroundStyle(model.shortcutProblem == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
+            }
+            Section {
                 LabeledContent("Your data") {
                     Button("Export…", action: export)
                     Button("Import…", action: importFile)
@@ -85,7 +95,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 340)
+        .frame(width: 440, height: 480)
         .confirmationDialog("Replace your data?",
                             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
                             presenting: pending) { d in
@@ -93,6 +103,10 @@ struct SettingsView: View {
         } message: { d in
             Text("The import has \(d.days.count) saved \(d.days.count == 1 ? "day" : "days"). \(d.todo == TaskData() ? "It replaces your schedules and history. Your tasks stay." : "It replaces your schedules, history and tasks.")")
         }
+    }
+
+    private func shortcut(_ key: WritableKeyPath<TaskSettings, Shortcut>) -> Binding<Shortcut> {
+        Binding(get: { model.taskSettings[keyPath: key] }, set: { model.taskSettings[keyPath: key] = $0 })
     }
 
     private func stepper(_ title: String, _ key: WritableKeyPath<TaskSettings, Int>, _ range: ClosedRange<Int>,

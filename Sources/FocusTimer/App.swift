@@ -1,6 +1,7 @@
 import AppKit
 import FocusCore
 import SwiftUI
+import UserNotifications
 
 // A plain AppKit entry point: a SwiftUI App needs a scene, and macOS opens a window for it at launch.
 @main
@@ -23,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var settings: NSWindow?
     private var shown: MenuBarLabel?
     private var keys: Any?
+    private var hotKeys: HotKeys!
+    private lazy var quick = QuickPanel(model: model)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -34,7 +37,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         popover.behavior = .transient
         popover.delegate = self
 
-        model.onStatus = { [weak self] in self?.updateStatusItem($0) }
+        Notifier.prepare(self)
+        hotKeys = HotKeys { [weak self] action in
+            switch action {
+            case .cameUp: self?.quick.toggle()
+            case .done: self?.model.doneKey()
+            }
+        }
+        model.onStatus = { [weak self] in
+            self?.updateStatusItem($0)
+            self?.updateHotKeys()
+        }
         model.openSettings = { [weak self] in self?.showSettings() }
         model.inFront = { [weak self] in
             guard let self, NSApp.isActive else { return false }
@@ -45,6 +58,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         }
         model.start()
         showWindow()
+    }
+
+    private func updateHotKeys() {
+        let set = model.engine.data.todo.set
+        var wanted: [HotKeys.Action: Shortcut] = [:]
+        if !model.recordingShortcut {
+            wanted[.cameUp] = set.cameUp
+            // Only while a session runs, so other apps keep it the rest of the time.
+            if model.engine.taskSessionLive { wanted[.done] = set.done }
+        }
+        let refused = hotKeys.set(wanted).values.map(\.name).sorted()
+        let problem = refused.isEmpty ? nil : "\(refused.joined(separator: " and ")) can't be used. Choose another."
+        if !model.recordingShortcut, model.shortcutProblem != problem { model.shortcutProblem = problem }
     }
 
     /// Keys for the task view, in the window's Today page and the popover.
@@ -215,4 +241,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) { model.save() }
+}
+
+extension AppDelegate: UNUserNotificationCenterDelegate {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler done: @escaping () -> Void) {
+        let pressed = response.actionIdentifier
+        let question = response.notification.request.content.userInfo["question"] as? String
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { self.answered(pressed, question) }
+        }
+        done()
+    }
+
+    /// Shown only when neither the window nor the popover is in front, so Settings doesn't hide a question.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                            withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done(notification.request.identifier == "task" ? [.banner] : [])
+    }
+
+    func answered(_ pressed: String, _ question: String?) {
+        if pressed == UNNotificationDefaultActionIdentifier {
+            showWindow()
+        } else if let question, let button = Notifier.Button(rawValue: pressed) {
+            model.answer(button, to: question)
+        }
+    }
 }

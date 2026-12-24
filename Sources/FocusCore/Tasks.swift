@@ -95,6 +95,26 @@ public struct CameUp: Codable, Equatable, Sendable {
     public var now: Bool
 }
 
+/// A shortcut that works in every app, in the system's own key code and modifier bits.
+public struct Shortcut: Codable, Equatable, Sendable {
+    public var key: Int
+    public var mods: Int
+    /// How it is shown, such as ⌥Space.
+    public var name: String
+
+    public init(key: Int, mods: Int, name: String) { (self.key, self.mods, self.name) = (key, mods, name) }
+
+    public static let off = Shortcut(key: -1, mods: 0, name: "")
+    public var isOff: Bool { key < 0 }
+
+    /// Off when a file holds something that can't be a shortcut, or one that plain typing would press.
+    fileprivate var checked: Shortcut {
+        let known = 0x100 | 0x200 | 0x800 | 0x1000, needed = 0x100 | 0x800 | 0x1000
+        guard (0...127).contains(key), mods & ~known == 0, mods & needed != 0, (1...20).contains(name.count) else { return .off }
+        return self
+    }
+}
+
 public struct TaskSettings: Codable, Equatable, Sendable {
     /// Minutes for a new task.
     public var minutes = 10
@@ -102,8 +122,22 @@ public struct TaskSettings: Codable, Equatable, Sendable {
     public var most = 3
     /// Minutes over before a task is parked.
     public var over = 5
+    /// Something came up.
+    public var cameUp = Shortcut(key: 49, mods: 0x800, name: "⌥Space")
+    /// Done, or start the next task. Only while a session runs.
+    public var done = Shortcut(key: 36, mods: 0x1800, name: "⌃⌥Return")
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init()
+        minutes = try c.decodeIfPresent(Int.self, forKey: .minutes) ?? minutes
+        most = try c.decodeIfPresent(Int.self, forKey: .most) ?? most
+        over = try c.decodeIfPresent(Int.self, forKey: .over) ?? over
+        cameUp = try c.decodeIfPresent(Shortcut.self, forKey: .cameUp)?.checked ?? cameUp
+        done = try c.decodeIfPresent(Shortcut.self, forKey: .done)?.checked ?? done
+    }
 
     var clamped: TaskSettings {
         var s = self
@@ -689,6 +723,17 @@ extension Engine {
     }
 
     // MARK: Reading
+
+    /// Names the question being asked, so a notification button pressed late can be told apart.
+    /// Nil when nothing is asked.
+    public var question: String? {
+        guard let r = run, let i = current else { return nil }
+        switch r.state {
+        case .timesUp, .between: return "\(r.state.rawValue) \(r.sits[i].task) \(r.at.timeIntervalSince1970)"
+        case .noAnswer: return "\(r.state.rawValue) \(r.sits[i].task) \((r.parked ?? r.at).timeIntervalSince1970)"
+        default: return nil
+        }
+    }
 
     public func taskStatus(_ now: Date) -> TaskStatus {
         guard let r = run else {

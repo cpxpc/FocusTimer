@@ -21,6 +21,10 @@ final class AppModel {
     private(set) var statsVersion = 0
     private(set) var loadProblem: String?
     private(set) var saveProblem: String?
+    /// Shortcuts the system refused.
+    var shortcutProblem: String?
+    /// A new shortcut is being typed in Settings.
+    var recordingShortcut = false
     var message = ""
     enum Page: String, CaseIterable { case today = "Today", schedule = "Schedule", insights = "Insights" }
     var page = Page.today
@@ -100,6 +104,7 @@ final class AppModel {
         let t = engine.taskStatus(now)
         if t != tasks { tasks = t }
         if engine.data.todo.mode != mode { mode = engine.data.todo.mode }
+        Notifier.settle(engine.question)
         // The menu bar follows whatever is counting.
         onStatus?(engine.clockSuspended || mode == .tasks && !running && s.mode == .paused
             ? menuBarLabel(for: t) : menuBarLabel(for: s))
@@ -204,6 +209,39 @@ final class AppModel {
     private func ending(_ change: (inout Engine, Date) -> Void) {
         act(change)
         if tasks.state == .over { play(.done) }
+        // Pressed from another app: the next task is about to start.
+        if tasks.state == .between, !inFront() { ask("\(tasks.title): \(tasks.task ?? "")") }
+    }
+
+    private func ask(_ message: String) {
+        Notifier.post(message, kind: Notifier.Kind(tasks.state), question: engine.question)
+    }
+
+    /// The shortcut for done, which starts the next task when one is waiting.
+    func doneKey() {
+        switch tasks.state {
+        case .between: resumeTask()
+        case .running, .paused, .timesUp, .noAnswer: finishTask()
+        case .plan, .over, .rest: break
+        }
+    }
+
+    /// A notification button. One pressed after things moved on does nothing.
+    func answer(_ button: Notifier.Button, to question: String) {
+        guard engine.question == question else { return }
+        switch button {
+        case .done: finishTask()
+        case .add: addTime()
+        case .park, .wasnt: parkTask()
+        case .still: stillOnIt()
+        case .start: resumeTask()
+        case .wait: waitBetween()
+        }
+    }
+
+    func doNow(_ name: String, minutes: Int?) {
+        act { $0.doNow(name, minutes: minutes, $1) }
+        play(.start)
     }
 
     func startBreak() {
@@ -247,7 +285,12 @@ final class AppModel {
 
     private func notify(_ a: Alert) {
         play(a.tune)
-        if mode == .clock || !inFront() { Notifier.post(a.message) }
+        refresh()
+        if engine.clockSuspended || mode == .tasks {
+            if !inFront() { ask(a.message) }
+        } else {
+            Notifier.post(a.message)
+        }
         save()
     }
 
@@ -361,14 +404,66 @@ enum Notifier {
         Bundle.main.bundleIdentifier == nil ? nil : .current()
     }
 
+    /// What a notification asks, which decides its buttons.
+    enum Kind: String, CaseIterable {
+        case timesUp, noAnswer, between
+
+        init?(_ s: TaskStatus.State) {
+            switch s {
+            case .timesUp: self = .timesUp
+            case .noAnswer: self = .noAnswer
+            case .between: self = .between
+            default: return nil
+            }
+        }
+
+        /// In the order of the buttons in the window.
+        var buttons: [Button] {
+            switch self {
+            case .timesUp: [.done, .add, .park]
+            case .noAnswer: [.done, .still, .wasnt]
+            case .between: [.start, .wait]
+            }
+        }
+    }
+
+    enum Button: String {
+        case done = "Done", add = "Add 5 min", park = "Park it", still = "Still on it", wasnt = "I wasn't"
+        case start = "Start now", wait = "Wait"
+    }
+
+    /// The question on screen, taken away once it is answered.
+    @MainActor private static var asked: String?
+
+    static func prepare(_ delegate: UNUserNotificationCenterDelegate) {
+        center?.delegate = delegate
+        center?.setNotificationCategories(Set(Kind.allCases.map { k in
+            UNNotificationCategory(identifier: k.rawValue, actions: k.buttons.map {
+                UNNotificationAction(identifier: $0.rawValue, title: $0.rawValue)
+            }, intentIdentifiers: [])
+        }))
+    }
+
+    @MainActor static func settle(_ question: String?) {
+        guard let a = asked, a != question else { return }
+        asked = nil
+        center?.removePendingNotificationRequests(withIdentifiers: ["task"])
+        center?.removeDeliveredNotifications(withIdentifiers: ["task"])
+    }
+
     static func requestPermission() {
         center?.requestAuthorization(options: [.alert]) { _, _ in }
     }
 
-    static func post(_ message: String) {
+    @MainActor static func post(_ message: String, kind: Kind? = nil, question: String? = nil) {
         let c = UNMutableNotificationContent()
         c.title = "Focus"
         c.body = message
-        center?.add(UNNotificationRequest(identifier: "phase", content: c, trigger: nil))
+        if let kind, let question {
+            c.categoryIdentifier = kind.rawValue
+            c.userInfo = ["question": question]
+            asked = question
+        }
+        center?.add(UNNotificationRequest(identifier: kind == nil ? "phase" : "task", content: c, trigger: nil))
     }
 }

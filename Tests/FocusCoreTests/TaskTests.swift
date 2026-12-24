@@ -521,6 +521,54 @@ final class TaskTests: XCTestCase {
         XCTAssertNotNil(try AppData.decode(e.data.encoded()).todo.run)
     }
 
+    func testSettingsFromTheFirstVersionLoadAndShortcutsAreChecked() throws {
+        var e = engine(1)
+        var json = try JSONSerialization.jsonObject(with: e.data.encoded()) as! [String: Any]
+        func read(_ set: [String: Any]) throws -> TaskSettings {
+            var todo = json["todo"] as! [String: Any]
+            todo["set"] = set
+            json["todo"] = todo
+            let d = try AppData.decode(JSONSerialization.data(withJSONObject: json))
+            XCTAssertFalse(d.tasksUnreadable)
+            XCTAssertEqual(d.todo.list.count, 1)
+            return d.todo.set
+        }
+        let old = try read(["minutes": 15, "most": 4, "over": 5])
+        XCTAssertEqual(old.minutes, 15)
+        XCTAssertEqual(old.cameUp.name, "⌥Space")
+        XCTAssertEqual(old.done.name, "⌃⌥Return")
+        let keep: [String: Any] = ["key": 17, "mods": 0x1100, "name": "⌃⌘T"]
+        XCTAssertEqual(try read(["cameUp": keep]).cameUp, Shortcut(key: 17, mods: 0x1100, name: "⌃⌘T"))
+        for bad: [String: Any] in [["key": 0, "mods": 0, "name": "A"], ["key": 0, "mods": 0x200, "name": "⇧A"],
+                                   ["key": 4000, "mods": 0x800, "name": "x"], ["key": 0, "mods": -1, "name": "x"]] {
+            XCTAssertTrue(try read(["cameUp": bad]).cameUp.isOff, "a plain key would swallow typing")
+        }
+        var s = e.data.todo.set
+        s.cameUp = .off
+        e.setTaskSettings(s)
+        XCTAssertTrue(try AppData.decode(e.data.encoded()).todo.set.cameUp.isOff, "off stays off")
+    }
+
+    func testAQuestionIsOnlyTheSameUntilItIsAnswered() {
+        var e = engine(started: at(20, 0))
+        XCTAssertNil(e.question)
+        _ = e.tick(at(20, 10))
+        let first = e.question
+        XCTAssertNotNil(first)
+        _ = e.tick(at(20, 12))
+        XCTAssertEqual(e.question, first)
+        e.addTime(at(20, 12))
+        XCTAssertNil(e.question)
+        _ = e.tick(at(20, 17))
+        XCTAssertNotNil(e.question)
+        XCTAssertNotEqual(e.question, first, "the same task, asked again")
+        _ = e.tick(at(20, 30))
+        let parked = e.question
+        e.sleep(at(20, 31))
+        e.wake(at(20, 40))
+        XCTAssertEqual(e.question, parked)
+    }
+
     func testImportEndsTheSession() throws {
         var e = engine(started: at(20, 0))
         _ = e.tick(at(20, 3))
