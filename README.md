@@ -5,10 +5,11 @@ A quiet focus timer for macOS that lives in your menu bar.
 ![The Today page in light and dark mode](docs/today.png)
 
 - **Schedules, not just timers.** Say when you work (cron expressions) and how long to focus and rest. The rounds follow the clock.
+- **Task sessions.** Pick up to three small tasks, each with its own time. When time is up it asks, and what comes up meanwhile is parked for later.
 - **Menu bar status.** A ring that empties as the round goes by, with the minutes left beside it.
 - **Borrow time.** Take a longer break now and pay it back later at 1.5×.
 - **Insights.** Focused time against the plan, and the hours you focus best.
-- **Your data stays on your Mac.** It is one JSON file, with import and export.
+- **Your data stays on your Mac.** It is a JSON file, with import and export.
 
 ## Install
 
@@ -33,12 +34,12 @@ swift test
 
 | Path | What it holds |
 |---|---|
-| `Sources/FocusCore` | Schedules, rounds, borrowing and statistics. No UI. |
+| `Sources/FocusCore` | Schedules, rounds, borrowing, task sessions and statistics. No UI. |
 | `Sources/FocusTimer` | The menu bar item, window and views. |
-| `Tests/FocusCoreTests` | Engine tests, and parity tests against the original web page. |
+| `Tests/FocusCoreTests` | Engine and task tests, and parity tests against the original web page. |
 | `Focus timer.html` | The web page this app grew from. The parity tests run its code, so keep it here. |
 
-Data is stored in `~/Library/Application Support/FocusTimer/data.json`. Set `FOCUS_TIMER_HOME` to use another folder while testing.
+Data is stored in `~/Library/Application Support/FocusTimer/data.json`. Tasks are also copied to `tasks.json`, because version 1.0 drops them from the main file. Set `FOCUS_TIMER_HOME` to use another folder while testing.
 
 ## License
 

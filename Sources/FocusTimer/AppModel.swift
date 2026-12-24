@@ -7,6 +7,12 @@ import UserNotifications
 @MainActor @Observable
 final class AppModel {
     private(set) var status: Status
+    private(set) var tasks: TaskStatus
+    private(set) var mode = TaskData.Mode.clock
+    /// The task row being edited, which Option-Up and Option-Down move.
+    @ObservationIgnored var editingTask: Int?
+    /// The window or popover is in front, so a notification would only repeat it.
+    @ObservationIgnored var inFront: () -> Bool = { false }
     private(set) var profiles: [Profile] = []
     private(set) var profileID = 0
     private(set) var running = false
@@ -23,8 +29,8 @@ final class AppModel {
 
     @ObservationIgnored private(set) var engine: Engine
     @ObservationIgnored var openSettings: () -> Void = {}
-    @ObservationIgnored var onStatus: ((Status) -> Void)?
-    @ObservationIgnored private let store: Store
+    @ObservationIgnored var onStatus: ((MenuBarLabel) -> Void)?
+    @ObservationIgnored private var store: Store
     @ObservationIgnored private let chime = Chime()
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var activity: NSObjectProtocol?
@@ -37,7 +43,9 @@ final class AppModel {
         let now = Date()
         let (data, problem) = store.load()
         engine = Engine(data: data ?? AppData(since: Days().key(now)))
+        engine.reopen(now)
         status = engine.status(now)
+        tasks = engine.taskStatus(now)
         loadProblem = problem
         refresh()
     }
@@ -55,6 +63,13 @@ final class AppModel {
                 self?.act { e, _ in e.setDays(Days()) }
             }
         }
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.act { $0.sleep($1) } }
+        }
+        workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.act { $0.wake($1) } }
+        }
         tick()
     }
 
@@ -69,7 +84,7 @@ final class AppModel {
             statsVersion += 1
         }
         // Time since the last save is recounted on launch, so saving often isn't needed.
-        if engine.locked, now.timeIntervalSince(lastSave) > 30 { save() }
+        if busy, now.timeIntervalSince(lastSave) > 30 { save() }
         if let u = unsavedSince, now.timeIntervalSince(u) > 1 { save() }
         refresh(now)
     }
@@ -82,16 +97,23 @@ final class AppModel {
         if engine.data.pid != profileID { profileID = engine.data.pid }
         if engine.data.on != running { running = engine.data.on }
         if engine.data.snd != sound { sound = engine.data.snd }
-        onStatus?(s)
+        let t = engine.taskStatus(now)
+        if t != tasks { tasks = t }
+        if engine.data.todo.mode != mode { mode = engine.data.todo.mode }
+        // The menu bar follows whatever is counting.
+        onStatus?(engine.clockSuspended || mode == .tasks && !running && s.mode == .paused
+            ? menuBarLabel(for: t) : menuBarLabel(for: s))
 
-        if engine.locked, activity == nil {
+        if busy, activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
                                                             reason: "Focus timer running")
-        } else if !engine.locked, let a = activity {
+        } else if !busy, let a = activity {
             ProcessInfo.processInfo.endActivity(a)
             activity = nil
         }
     }
+
+    private var busy: Bool { engine.locked || engine.taskTicking }
 
     /// Applies a change, then saves and redraws.
     private func act(_ change: (inout Engine, Date) -> Void) {
@@ -154,16 +176,83 @@ final class AppModel {
         set { act { e, _ in e.setRange(newValue) } }
     }
 
+    // MARK: Tasks
+
+    func setMode(_ m: TaskData.Mode) { act { e, _ in e.setMode(m) } }
+
+    func startSession() {
+        act { $0.startSession($1) }
+        guard engine.taskSessionLive else { return }
+        play(.start)
+        Notifier.requestPermission()
+    }
+
+    func resumeTask() {
+        let next = tasks.state == .between
+        act { $0.resumeTask($1) }
+        play(next ? .focus : .start)
+    }
+
+    func pauseTask() { act { $0.pauseTask($1) } }
+    func waitBetween() { act { $0.waitBetween($1) } }
+    func finishTask() { ending { $0.finishTask($1) } }
+    func parkTask() { ending { $0.parkTask($1) } }
+    func addTime() { act { $0.addTime($1) } }
+    func stillOnIt() { act { $0.stillOnIt($1) } }
+    func endSession() { ending { $0.endSession($1) } }
+
+    private func ending(_ change: (inout Engine, Date) -> Void) {
+        act(change)
+        if tasks.state == .over { play(.done) }
+    }
+
+    func startBreak() {
+        act { $0.startBreak($1) }
+        play(.rest)
+    }
+
+    func planNext() { act { $0.planNext($1) } }
+
+    func addTask(_ name: String, minutes: Int?) { act { e, _ in e.addTask(name, minutes: minutes) } }
+    func parkNew(_ name: String, minutes: Int?) { act { $0.park(name, minutes: minutes, $1) } }
+    func setPicked(_ id: Int, _ on: Bool) { act { e, _ in e.setPicked(id, on) } }
+    func renameTask(_ id: Int, _ name: String) { act { e, _ in e.renameTask(id, name) } }
+    func setMinutes(_ id: Int, _ m: Int) { act { e, _ in e.setMinutes(id, m) } }
+    func deleteTask(_ id: Int) { act { e, _ in e.deleteTask(id) } }
+    func moveTask(_ id: Int, by step: Int) { act { e, _ in e.moveTask(id, by: step) } }
+
+    var taskSettings: TaskSettings {
+        get { _ = statsVersion; return engine.data.todo.set }
+        set { act { e, _ in e.setTaskSettings(newValue) } }
+    }
+
+    /// The action keys, for when no text is being edited. Returns whether the key was used.
+    func taskKey(_ key: String) -> Bool {
+        let s = tasks.state
+        switch (key, s) {
+        case ("\r", .plan): startSession()
+        case ("\r", .running), ("\r", .timesUp), ("\r", .noAnswer): finishTask()
+        case ("\r", .paused), ("\r", .between), (" ", .paused): resumeTask()
+        case ("\r", .over), ("\r", .rest): planNext()
+        case (" ", .running): pauseTask()
+        case ("a", .running), ("a", .timesUp): addTime()
+        case ("a", .noAnswer): stillOnIt()
+        case ("p", .running), ("p", .paused), ("p", .timesUp), ("p", .noAnswer): parkTask()
+        default: return false
+        }
+        return true
+    }
+
     // MARK: Alerts
 
     private func notify(_ a: Alert) {
         play(a.tune)
-        Notifier.post(a.message)
+        if mode == .clock || !inFront() { Notifier.post(a.message) }
         save()
     }
 
-    private func play(_ t: Tune) {
-        if engine.data.snd { chime.play(t) }
+    private func play(_ t: Tune?) {
+        if engine.data.snd, let t { chime.play(t) }
     }
 
     func toggleSound() {
@@ -175,7 +264,7 @@ final class AppModel {
 
     // MARK: Data
 
-    var hasHistory: Bool { !engine.data.days.isEmpty }
+    var hasHistory: Bool { !engine.data.days.isEmpty || !engine.data.todo.list.isEmpty || !engine.data.todo.log.isEmpty }
 
     /// Reads a Focus export without applying it, so the app can ask before replacing history.
     func readExport(_ json: Data) -> AppData? {
@@ -221,20 +310,49 @@ struct Store {
     }
 
     private var dataURL: URL { folder.appending(path: "data.json") }
+    /// Tasks again, in a file version 1.0 never touches. It drops them from data.json.
+    private var tasksURL: URL { folder.appending(path: "tasks.json") }
+    private var savedCopy: TaskCopy?
 
     func load() -> (AppData?, problem: String?) {
-        guard FileManager.default.fileExists(atPath: dataURL.path) else { return (nil, nil) }
-        do {
-            return (try AppData.decode(Data(contentsOf: dataURL)), nil)
-        } catch {
-            // Keep the unreadable file; the next save would overwrite it.
-            let aside = folder.appending(path: "data-unreadable-\(Int(Date().timeIntervalSince1970)).json")
-            try? FileManager.default.moveItem(at: dataURL, to: aside)
-            return (nil, "Saved data could not be read, so the app started fresh. The old file is kept as \(aside.lastPathComponent).")
+        var data: AppData?, problems: [String] = []
+        if FileManager.default.fileExists(atPath: dataURL.path) {
+            data = try? AppData.decode(Data(contentsOf: dataURL))
+            if data == nil {
+                let name = setAside(dataURL)
+                problems.append("Saved data could not be read, so the app started fresh. The old file is kept as \(name).")
+            } else if data!.tasksUnreadable {
+                problems.append("Saved tasks could not be read. The old file is kept as \(setAside(dataURL)).")
+            }
         }
+        if FileManager.default.fileExists(atPath: tasksURL.path) {
+            if let copy = try? TaskCopy.decode(Data(contentsOf: tasksURL)) {
+                var d = data ?? AppData(since: copy.days.keys.min() ?? Days().key(Date()))
+                if d.restoreTasks(copy) {
+                    data = d
+                    problems.append("Your tasks were missing from the saved data and were restored from their copy.")
+                }
+            } else {
+                _ = setAside(tasksURL)
+            }
+        }
+        return (data, problems.isEmpty ? nil : problems.joined(separator: " "))
     }
 
-    func save(_ d: AppData) throws { try d.encoded().write(to: dataURL, options: .atomic) }
+    /// Keeps a file that the next save would overwrite. Returns its new name.
+    private func setAside(_ url: URL) -> String {
+        let name = "\(url.deletingPathExtension().lastPathComponent)-unreadable-\(Int(Date().timeIntervalSince1970)).json"
+        try? FileManager.default.copyItem(at: url, to: folder.appending(path: name))
+        return name
+    }
+
+    mutating func save(_ d: AppData) throws {
+        try d.encoded().write(to: dataURL, options: .atomic)
+        let copy = TaskCopy(d)
+        guard copy != savedCopy, d.todo != TaskData() || FileManager.default.fileExists(atPath: tasksURL.path) else { return }
+        try copy.encoded().write(to: tasksURL, options: .atomic)
+        savedCopy = copy
+    }
 }
 
 enum Notifier {

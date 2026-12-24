@@ -15,13 +15,14 @@ struct MainView: View {
             }
             switch model.page {
             case .today:
-                VStack(spacing: 0) {
+                ModeSwitch().padding(.top, 8)
+                if model.mode == .tasks { TaskPage() } else { VStack(spacing: 0) {
                     Spacer(minLength: 16)
                     NowView(size: 320).frame(maxWidth: 420)
                     Spacer(minLength: 16)
                     DayLine().frame(maxWidth: 480).padding(.bottom, 32)
                 }
-                .padding(.horizontal, 40)
+                .padding(.horizontal, 40) }
             case .schedule: page { ScheduleView() }
             case .insights: page { InsightsView() }
             }
@@ -68,6 +69,11 @@ struct SettingsView: View {
             Section {
                 Toggle("Sound", isOn: Binding(get: { model.sound }, set: { _ in model.toggleSound() }))
             }
+            Section("Tasks") {
+                stepper("Time for a new task", \.minutes, 1...180, "min", step: 5)
+                stepper("Tasks in a session", \.most, 1...10, "")
+                stepper("Park a task after", \.over, 1...60, "min over")
+            }
             Section {
                 LabeledContent("Your data") {
                     Button("Export…", action: export)
@@ -79,13 +85,26 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 170)
+        .frame(width: 440, height: 340)
         .confirmationDialog("Replace your data?",
                             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
                             presenting: pending) { d in
             Button("Replace", role: .destructive) { model.replaceData(with: d) }
         } message: { d in
-            Text("The import has \(d.days.count) saved \(d.days.count == 1 ? "day" : "days"). It replaces your schedules and history.")
+            Text("The import has \(d.days.count) saved \(d.days.count == 1 ? "day" : "days"). \(d.todo == TaskData() ? "It replaces your schedules and history. Your tasks stay." : "It replaces your schedules, history and tasks.")")
+        }
+    }
+
+    private func stepper(_ title: String, _ key: WritableKeyPath<TaskSettings, Int>, _ range: ClosedRange<Int>,
+                         _ unit: String, step: Int = 1) -> some View {
+        let value = model.taskSettings[keyPath: key]
+        return Stepper {
+            LabeledContent(title) { Text("\(value) \(unit)").monospacedDigit() }
+        } onIncrement: {
+            // Whole steps: 1, 5, 10.
+            model.taskSettings[keyPath: key] = min(range.upperBound, (value / step + 1) * step)
+        } onDecrement: {
+            model.taskSettings[keyPath: key] = max(range.lowerBound, ((value + step - 1) / step - 1) * step)
         }
     }
 

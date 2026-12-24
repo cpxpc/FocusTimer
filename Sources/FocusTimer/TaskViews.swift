@@ -1,0 +1,499 @@
+import AppKit
+import FocusCore
+import SwiftUI
+
+/// Clock or tasks. Hidden while a task session or its break runs, because only one counts at a time.
+struct ModeSwitch: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let _ = model.statsVersion
+        if !model.engine.clockSuspended {
+            HStack(spacing: 2) {
+                side("Clock", .clock)
+                side("Tasks", .tasks)
+            }
+            .padding(2).background(Color.ink.opacity(0.05), in: .capsule)
+        }
+    }
+
+    // The system's segmented control is hard to read in a window that isn't in front.
+    private func side(_ title: String, _ mode: TaskData.Mode) -> some View {
+        let on = model.mode == mode
+        return Button { model.setMode(mode) } label: {
+            Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(on ? Color.ink : .quiet)
+                .padding(.horizontal, 14).frame(height: 24)
+                .background(on ? Color.ink.opacity(0.12) : .clear, in: .capsule).contentShape(.capsule)
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// One arc for each task still to do. The current one is last, so the ring empties back towards 12 o'clock.
+struct TaskDial: View {
+    let status: TaskStatus
+    let size: CGFloat
+
+    var body: some View {
+        let width = size * 0.016, s = status
+        ZStack {
+            Circle().stroke(Color.hairline, lineWidth: width / 2)
+            switch s.state {
+            case .timesUp: dashed(s.fraction, .ink)
+            case .paused where s.arcs.isEmpty: dashed(s.fraction, .ink)
+            case .noAnswer: dashed(1, .quiet)
+            case .rest: arc(0, s.fraction, .rest)
+            default:
+                ForEach(Array(s.arcs.enumerated()), id: \.offset) { i, part in
+                    let from = s.arcs[..<i].reduce(0, +)
+                    let current = i == s.arcs.count - 1 && (s.state == .running || s.state == .paused)
+                    // A small gap keeps neighbours apart; round caps need more of it.
+                    let gap = s.arcs.count > 1 ? min(0.012, part / 3) : 0
+                    arc(from + gap, from + part - gap, current ? .focus : .quiet.opacity(0.45))
+                }
+            }
+            VStack(spacing: size * 0.02) {
+                Text(s.headline)
+                    .font(.system(size: size * (s.state == .plan ? 0.17 : 0.23), weight: .thin)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.5).foregroundStyle(Color.ink)
+                Text(s.title).font(.system(size: max(12, size * 0.044))).foregroundStyle(Color.quiet)
+                    .multilineTextAlignment(.center).lineLimit(2)
+            }
+            .padding(size * 0.12)
+        }
+        .frame(width: size, height: size)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func arc(_ from: Double, _ to: Double, _ color: Color) -> some View {
+        Circle().trim(from: from, to: max(from, to))
+            .stroke(color, style: StrokeStyle(lineWidth: size * 0.016, lineCap: .round)).rotationEffect(.degrees(-90))
+    }
+
+    private func dashed(_ part: Double, _ color: Color) -> some View {
+        let width = size * 0.016
+        return Circle().trim(from: 0, to: part)
+            .stroke(color, style: StrokeStyle(lineWidth: width, dash: [width, width * 1.5])).rotationEffect(.degrees(-90))
+    }
+}
+
+/// The task view in the window: the dial and its actions stay put, the lists scroll.
+struct TaskPage: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let state = model.tasks.state
+        VStack(spacing: 20) {
+            if state == .over {
+                TaskSummary(size: 320)
+            } else {
+                TaskDial(status: model.tasks, size: state == .plan ? 200 : 320)
+                TaskName(size: 19)
+            }
+            TaskActions(compact: false)
+            TaskEntry()
+            ScrollView { TaskLists().padding(.bottom, 24) }
+        }
+        .padding(.top, 20).padding(.horizontal, 40).frame(maxWidth: 560)
+    }
+}
+
+/// The same, smaller, for the popover.
+struct TaskPanel: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let _ = model.statsVersion
+        let state = model.tasks.state, e = model.engine
+        // A scroll view has no height of its own, so the popover needs one worked out.
+        let session = e.taskSessionLive ? e.data.todo.run!.sits.count : e.data.todo.pick.count
+        let rows = max(1, session) + e.later.count, headings = e.later.isEmpty ? 1 : 2
+        VStack(spacing: 14) {
+            if state == .over {
+                TaskSummary(size: 200)
+            } else {
+                TaskDial(status: model.tasks, size: state == .plan ? 168 : 200)
+                TaskName(size: 15)
+            }
+            TaskActions(compact: true)
+            TaskEntry()
+            ScrollView { TaskLists() }.frame(height: min(190, Double(rows * 30 + headings * 26)))
+        }
+    }
+}
+
+private struct TaskName: View {
+    @Environment(AppModel.self) private var model
+    let size: CGFloat
+
+    var body: some View {
+        if let name = model.tasks.task {
+            Text(name).font(.system(size: size)).foregroundStyle(Color.ink).lineLimit(2).multilineTextAlignment(.center)
+        }
+    }
+}
+
+/// Only what can be done now, the main action first.
+private struct TaskActions: View {
+    @Environment(AppModel.self) private var model
+    let compact: Bool
+
+    var body: some View {
+        let _ = model.statsVersion
+        let state = model.tasks.state
+        VStack(spacing: 10) {
+            // Three buttons can be too wide for the popover; then the main one gets a line to itself.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: compact ? 8 : 10) { first; rest }
+                VStack(spacing: 8) { first; HStack(spacing: 8) { rest } }
+            }
+            HStack(spacing: 18) {
+                if state == .running { Button("Add 5 min") { model.addTime() } }
+                if state == .running || state == .paused { Button("Park it") { model.parkTask() } }
+                if [.running, .paused, .timesUp, .between].contains(state) {
+                    Button("End session") { model.endSession() }
+                }
+            }
+            .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color.quiet)
+        }
+    }
+
+    private func button(_ title: String, solid: Bool = false, _ action: @escaping () -> Void) -> some View {
+        Button(title, action: action).buttonStyle(QuietButton(solid: solid, compact: compact))
+    }
+
+    @ViewBuilder private var first: some View {
+        switch model.tasks.state {
+        case .plan:
+            if !model.tasks.arcs.isEmpty {
+                button("Start", solid: true) { model.startSession() }
+                    .disabled(!canStart).help(canStart ? "" : "Finish borrowing or paying back first")
+            }
+        case .running, .timesUp, .noAnswer: button("Done", solid: true) { model.finishTask() }
+        case .paused: button("Resume", solid: true) { model.resumeTask() }
+        case .between: button("Start now", solid: true) { model.resumeTask() }
+        case .over, .rest: button("Plan next", solid: true) { model.planNext() }
+        }
+    }
+
+    @ViewBuilder private var rest: some View {
+        switch model.tasks.state {
+        case .plan, .rest: EmptyView()
+        case .running: button("Pause") { model.pauseTask() }
+        case .paused: button("Done") { model.finishTask() }
+        case .timesUp:
+            button("Add 5 min") { model.addTime() }
+            button("Park it") { model.parkTask() }
+        case .noAnswer:
+            if let m = model.tasks.stillAdds { button("Still on it, +\(m) min") { model.stillOnIt() } }
+            button("I wasn't") { model.parkTask() }
+        case .between: button("Wait") { model.waitBetween() }
+        case .over: button(breakTitle) { model.startBreak() }
+        }
+    }
+
+    private var canStart: Bool {
+        let _ = model.statsVersion
+        return model.engine.data.lend == nil && model.engine.data.repay == nil
+    }
+
+    /// A scheduled break that waited for the session takes the place of the usual five minutes.
+    private var breakTitle: String {
+        model.engine.scheduledBreakEnd(Date()).map { "Break until \(model.engine.days.clock($0))" } ?? "Break 5 min"
+    }
+}
+
+/// How the session went.
+private struct TaskSummary: View {
+    @Environment(AppModel.self) private var model
+    let size: CGFloat
+
+    var body: some View {
+        let _ = model.statsVersion
+        let e = model.engine, sits = e.data.todo.run?.sits ?? []
+        let planned = sits.reduce(0) { $0 + $1.plan }
+        VStack(spacing: size * 0.05) {
+            Text(model.tasks.headline).font(.system(size: size * 0.23, weight: .thin)).foregroundStyle(Color.ink)
+            Text("Session over. You planned \(Format.duration(Double(planned) * 60)).")
+                .font(.system(size: 13)).foregroundStyle(Color.quiet)
+            VStack(alignment: .leading, spacing: 6) {
+                line("Done", sits.filter { $0.out == .done })
+                line("Parked", sits.filter { $0.out == .parked })
+                line("Unfinished", sits.filter { $0.out == .unfinished && $0.start != nil })
+                line("Not started", sits.filter { $0.out == .unfinished && $0.start == nil })
+                line("Came up", e.cameUp.map(\.name))
+            }
+            .font(.system(size: 13)).frame(maxWidth: 360)
+        }
+        .padding(.top, size * 0.06)
+    }
+
+    private func line(_ title: String, _ sits: [Sitting]) -> some View {
+        line(title, sits.map { $0.start == nil ? $0.name : "\($0.name), \(Int(($0.sec / 60).rounded())) of \($0.plan) min" })
+    }
+
+    @ViewBuilder private func line(_ title: String, _ names: [String]) -> some View {
+        if !names.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(title).foregroundStyle(Color.quiet).frame(width: 74, alignment: .leading)
+                Text(names.joined(separator: "\n")).foregroundStyle(Color.ink)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+}
+
+/// Adds a task, or parks what came up while a session runs.
+private struct TaskEntry: View {
+    @Environment(AppModel.self) private var model
+    @State private var text = ""
+    /// Minutes chosen with the arrow keys.
+    @State private var chosen: Int?
+    @State private var note = ""
+
+    var body: some View {
+        let _ = model.statsVersion
+        let e = model.engine, live = e.taskSessionLive, typed = parseTask(text)
+        let usual = chosen == nil && typed.minutes == nil ? e.usualMinutes(typed.name) : nil
+        let minutes = chosen ?? typed.minutes ?? usual ?? model.taskSettings.minutes
+        if model.tasks.state != .noAnswer {
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    TaskField(text: $text, prompt: live ? "Something came up?" : "What needs doing?") {
+                        add(typed.name, chosen ?? typed.minutes, live)
+                    } step: { up in
+                        // Steps of five: 12 goes to 15 or 10.
+                        chosen = up ? min(180, (minutes / 5 + 1) * 5) : max(1, ((minutes + 4) / 5 - 1) * 5)
+                    }
+                    Text(usual != nil ? "usually \(minutes) min" : "\(minutes) min")
+                        .font(.system(size: 12)).monospacedDigit().foregroundStyle(Color.quiet)
+                }
+                .padding(.horizontal, 12).frame(height: 34)
+                .background(Color.ink.opacity(0.05), in: .rect(cornerRadius: 8))
+                let message = !live && e.sessionFull ? "This session is full. New tasks go to Later." : note
+                if !message.isEmpty { Text(message).font(.system(size: 12)).foregroundStyle(Color.quiet) }
+            }
+            .onChange(of: text) { old, new in
+                if parseTask(old).minutes != parseTask(new).minutes || new.isEmpty { chosen = nil }
+                if !new.isEmpty { note = "" }
+            }
+            .onChange(of: model.tasks.task) { note = "" }
+        }
+    }
+
+    private func add(_ name: String, _ minutes: Int?, _ live: Bool) {
+        if name.isEmpty {
+            if model.tasks.state == .plan { model.startSession() }
+            return
+        }
+        if live {
+            model.parkNew(name, minutes: minutes)
+            note = "Parked." + (model.tasks.task.map { " Back to \($0)." } ?? "")
+        } else {
+            model.addTask(name, minutes: minutes)
+        }
+        text = ""
+        chosen = nil
+    }
+}
+
+/// An AppKit field, because its commands arrive only after an input method is done with the key.
+/// Return and the arrows can then never cut off Chinese that is still being composed.
+struct TaskField: NSViewRepresentable {
+    static let id = NSUserInterfaceItemIdentifier("task-field")
+    @Binding var text: String
+    let prompt: String
+    let submit: () -> Void
+    let step: (_ up: Bool) -> Void
+
+    static func find(in view: NSView?) -> NSTextField? {
+        guard let view else { return nil }
+        if view.identifier == id { return view as? NSTextField }
+        return view.subviews.lazy.compactMap { find(in: $0) }.first
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let f = NSTextField()
+        f.identifier = Self.id
+        f.isBordered = false
+        f.drawsBackground = false
+        f.focusRingType = .none
+        f.font = .systemFont(ofSize: 14)
+        f.cell?.isScrollable = true
+        f.cell?.wraps = false
+        f.delegate = context.coordinator
+        f.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        f.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return f
+    }
+
+    func updateNSView(_ f: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        f.placeholderString = prompt
+        f.setAccessibilityLabel(prompt)
+        // Setting the text would end composition, so leave it alone until the input method is done.
+        let composing = (f.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+        if !composing, f.stringValue != text { f.stringValue = text }
+    }
+
+    @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: TaskField
+        init(_ parent: TaskField) { self.parent = parent }
+
+        func controlTextDidChange(_ n: Notification) {
+            guard let f = n.object as? NSTextField else { return }
+            parent.text = f.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            switch command {
+            case #selector(NSResponder.insertNewline(_:)): parent.submit()
+            case #selector(NSResponder.moveUp(_:)): parent.step(true)
+            case #selector(NSResponder.moveDown(_:)): parent.step(false)
+            case #selector(NSResponder.cancelOperation(_:)): control.window?.makeFirstResponder(nil)
+            default: return false
+            }
+            return true
+        }
+    }
+}
+
+/// One list with a line in it: this session above, later below.
+private struct TaskLists: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let _ = model.statsVersion
+        let e = model.engine, live = e.taskSessionLive
+        let sits = live ? e.data.todo.run!.sits : []
+        let picked = e.data.todo.pick.compactMap { id in e.data.todo.list.first { $0.id == id } }
+        let taken = live ? sits.count : picked.count
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("This session")
+                Spacer()
+                Text("\(taken) of \(e.data.todo.set.most)").monospacedDigit()
+            }
+            .heading()
+            if live {
+                let current = sits.firstIndex { $0.out == nil }
+                ForEach(Array(sits.enumerated()), id: \.element.task) { i, s in
+                    if s.out == nil, let t = e.data.todo.list.first(where: { $0.id == s.task }) {
+                        TaskRow(task: t, dot: i == current ? .current : .picked, started: s.start != nil)
+                    } else {
+                        EndedRow(sitting: s)
+                    }
+                }
+            } else if picked.isEmpty {
+                Text("Pick up to \(e.data.todo.set.most) tasks").font(.system(size: 13)).foregroundStyle(Color.quiet)
+                    .frame(height: 30)
+            } else {
+                ForEach(picked) { TaskRow(task: $0, dot: .picked, started: false) }
+            }
+            if !e.later.isEmpty {
+                Rectangle().fill(Color.hairline).frame(height: 1)
+                Text("Later").heading()
+                ForEach(e.later) { TaskRow(task: $0, dot: .later, started: false) }
+            }
+        }
+    }
+}
+
+private extension View {
+    func heading() -> some View {
+        font(.system(size: 12, weight: .medium)).foregroundStyle(Color.quiet).frame(height: 25)
+    }
+}
+
+/// A finished or parked task keeps its place until the session ends.
+private struct EndedRow: View {
+    let sitting: Sitting
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: sitting.out == .done ? "checkmark" : "arrow.turn.right.down")
+                .font(.system(size: 9, weight: .semibold)).frame(width: 12)
+            Text(sitting.name).strikethrough(sitting.out == .done).lineLimit(1)
+            Spacer()
+            Text("\(Int((sitting.sec / 60).rounded())) min").font(.system(size: 12)).monospacedDigit()
+        }
+        .font(.system(size: 13)).foregroundStyle(Color.quiet).frame(height: 30)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(sitting.out == .done ? "Done" : "Parked")
+    }
+}
+
+private struct TaskRow: View {
+    enum Dot { case current, picked, later }
+    private enum Part { case name, minutes }
+
+    @Environment(AppModel.self) private var model
+    let task: TaskItem
+    let dot: Dot
+    let started: Bool
+    @State private var name = ""
+    @State private var minutes = ""
+    @FocusState private var focus: Part?
+
+    var body: some View {
+        let _ = model.statsVersion
+        let left = Int((task.left / 60).rounded(.up)), full = model.engine.sessionFull
+        HStack(spacing: 10) {
+            Button { model.setPicked(task.id, dot == .later) } label: {
+                Circle().fill(dot == .later ? .clear : Color.focus)
+                    .overlay(Circle().stroke(dot == .later ? Color.quiet.opacity(0.5) : .clear))
+                    .frame(width: 9, height: 9).frame(width: 12, height: 24).contentShape(.rect)
+            }
+            // Not `disabled`, which would fade the current task's dot.
+            .buttonStyle(.plain).allowsHitTesting(!started && !(dot == .later && full))
+            .help(started ? "" : dot != .later ? "Move to Later" : full ? "This session is full" : "Move to this session")
+            .accessibilityLabel(dot == .later ? "Move \(task.name) to this session" : "Move \(task.name) to Later")
+            TextField("Name", text: $name).focused($focus, equals: .name)
+                .foregroundStyle(dot == .later ? Color.quiet : .ink).fontWeight(dot == .current ? .medium : .regular)
+            if started {
+                Text("\(task.plan) min").font(.system(size: 12)).monospacedDigit().foregroundStyle(Color.quiet)
+            } else {
+                TextField("Minutes", text: $minutes).focused($focus, equals: .minutes)
+                    .multilineTextAlignment(.trailing).frame(width: 30)
+                    .font(.system(size: 12)).monospacedDigit().foregroundStyle(Color.quiet)
+                Text("min").font(.system(size: 12)).foregroundStyle(Color.quiet).padding(.leading, -6)
+            }
+        }
+        .textFieldStyle(.plain).labelsHidden().font(.system(size: 13)).frame(height: 30)
+        .onAppear { reset(left) }
+        .onChange(of: task) { if focus == nil { reset(left) } }
+        .onChange(of: focus) { old, new in
+            if let old { commit(old, left) }
+            if new != nil { model.editingTask = task.id } else if model.editingTask == task.id { model.editingTask = nil }
+        }
+        .onSubmit { focus = nil }
+        .onExitCommand {
+            reset(left)
+            focus = nil
+        }
+        .contextMenu {
+            Button("Move Up") { model.moveTask(task.id, by: -1) }
+            Button("Move Down") { model.moveTask(task.id, by: 1) }
+            Divider()
+            Button("Delete", role: .destructive) { model.deleteTask(task.id) }.disabled(started)
+        }
+    }
+
+    private func reset(_ left: Int) {
+        name = task.name
+        minutes = String(left)
+    }
+
+    private func commit(_ part: Part, _ left: Int) {
+        switch part {
+        case .name:
+            if name != task.name { model.renameTask(task.id, name) }
+            if name.trimmingCharacters(in: .whitespaces).isEmpty { name = task.name }
+        case .minutes:
+            if let m = Int(minutes), m != left, (1...180).contains(m) { model.setMinutes(task.id, m) } else { minutes = String(left) }
+        }
+    }
+}

@@ -80,7 +80,7 @@ final class TaskTests: XCTestCase {
     private func unanswered() -> Engine {
         var e = engine(started: at(20, 0))
         _ = e.tick(at(20, 10))
-        XCTAssertEqual(e.tick(at(20, 15)), [Alert(tune: .rest, message: "No answer, so it is parked: A")])
+        XCTAssertEqual(e.tick(at(20, 15)), [Alert(tune: nil, message: "No answer, so it is parked: A")])
         XCTAssertEqual(e.tick(at(20, 40)), [], "nothing else starts")
         XCTAssertEqual(state(e), .noAnswer)
         XCTAssertEqual(e.taskStatus(at(20, 40)).title, "Parked at 20:15")
@@ -230,19 +230,88 @@ final class TaskTests: XCTestCase {
         XCTAssertEqual(focus(e), 600 + 12 * 60, accuracy: 0.01)
     }
 
-    func testQuitIsReplayedAndNothingNewStarts() throws {
+    private func reopened(_ e: Engine, _ now: Date) throws -> Engine {
+        var r = Engine(data: try AppData.decode(e.data.encoded()), days: days)
+        r.reopen(now)
+        XCTAssertEqual(r.tick(now), [])
+        return r
+    }
+
+    func testQuitPausesAtTheLastSavedMoment() throws {
         var e = engine(started: at(20, 0))
         _ = e.tick(at(20, 2))
-        e = Engine(data: try AppData.decode(e.data.encoded()), days: days)
-        XCTAssertEqual(e.tick(at(21, 0)).count, 1, "only the last change is announced")
-        XCTAssertEqual(state(e), .noAnswer)
-        XCTAssertEqual(e.taskStatus(at(21, 0)).title, "Parked at 20:15")
+        e = try reopened(e, at(21, 0))
+        XCTAssertEqual(state(e), .paused)
+        XCTAssertEqual(e.taskStatus(at(21, 0)).headline, "08:00")
+        XCTAssertEqual(focus(e), 120, accuracy: 0.01)
+
+        e = engine(started: at(20, 0))
+        _ = e.tick(at(20, 12))
+        e = try reopened(e, at(21, 0))
+        XCTAssertEqual(state(e), .paused)
+        XCTAssertEqual(e.taskStatus(at(21, 0)).headline, "+02:00")
 
         e = engine(started: at(20, 0))
         e.finishTask(at(20, 1))
+        e = try reopened(e, at(20, 1, 9))
+        XCTAssertEqual(state(e), .paused, "nothing new starts")
+
+        e = unanswered()
+        e = try reopened(e, at(20, 50))
+        XCTAssertEqual(e.taskStatus(at(20, 51)).stillAdds, 31, "closed from 20:40 to 20:50")
+    }
+
+    func testQuitLeavesTheClockAsItWas() throws {
+        var e = engine(1)
+        e.toggle(at(9, 0))
+        _ = e.tick(at(9, 1))
         e = Engine(data: try AppData.decode(e.data.encoded()), days: days)
-        XCTAssertEqual(e.tick(at(21, 0)), [])
-        XCTAssertEqual(state(e), .paused)
+        e.reopen(at(9, 20))
+        _ = e.tick(at(9, 20))
+        XCTAssertEqual(focus(e), 1200, accuracy: 0.01)
+    }
+
+    func testTasksComeBackAfterVersionOneDroppedThem() throws {
+        var e = engine(started: at(20, 0))
+        e.finishTask(at(20, 4))
+        let copy = try TaskCopy.decode(TaskCopy(e.data).encoded())
+        var json = try JSONSerialization.jsonObject(with: e.data.encoded()) as! [String: Any]
+        json["todo"] = nil
+        json["days"] = [today: ["f": 240, "l": 0, "r": 0, "h": e.data.days[today]!.h] as [String: Any]]
+        var d = try AppData.decode(JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(d.days[today]!.k)
+        XCTAssertTrue(d.restoreTasks(copy))
+        XCTAssertEqual(d.todo, e.data.todo)
+        XCTAssertEqual(d.days[today]!.k!, 240, accuracy: 0.01)
+        XCTAssertFalse(d.restoreTasks(copy), "tasks already there are never replaced")
+    }
+
+    func testImportWithoutTasksKeepsThem() {
+        var e = engine(started: at(20, 0))
+        _ = e.tick(at(20, 3))
+        e.load(AppData(since: today), now: at(20, 5))
+        XCTAssertEqual(e.later.map(\.name), ["A", "B"])
+        XCTAssertNil(e.data.todo.run)
+        XCTAssertEqual(e.data.todo.log.count, 1)
+    }
+
+    func testRingEmptiesBackTowardsTwelve() {
+        var e = engine(3)
+        XCTAssertEqual(e.taskStatus(at(20, 0)).arcs.count, 3)
+        e.startSession(at(20, 0))
+        XCTAssertEqual(e.taskStatus(at(20, 0)).arcs.reduce(0, +), 1, accuracy: 0.001)
+        XCTAssertEqual(e.taskStatus(at(20, 5)).arcs.last!, 1 / 6.0, accuracy: 0.001)
+        XCTAssertEqual(e.taskStatus(at(20, 5)).arcs.reduce(0, +), 5 / 6.0, accuracy: 0.001)
+        e.finishTask(at(20, 5))
+        XCTAssertEqual(e.taskStatus(at(20, 5)).arcs.reduce(0, +), 2 / 3.0, accuracy: 0.001)
+    }
+
+    func testWhatCameUpIsRecorded() {
+        var e = engine(started: at(20, 0))
+        e.park("Tea", at(20, 1))
+        e.doNow("Call", at(20, 2))
+        XCTAssertEqual(e.cameUp.map(\.name), ["Tea", "Call"])
+        XCTAssertEqual(e.cameUp.map(\.now), [false, true])
     }
 
     // MARK: Next to the clock
@@ -324,7 +393,7 @@ final class TaskTests: XCTestCase {
         e.resumeTask(at(20, 2))
         XCTAssertFalse(e.canDoNow, "every task has been started")
         XCTAssertFalse(e.doNow("Quick", at(20, 3)))
-        XCTAssertNotNil(e.park("Quick"))
+        XCTAssertNotNil(e.park("Quick", at(20, 3)))
         XCTAssertTrue(e.later[0].up)
     }
 
@@ -339,7 +408,7 @@ final class TaskTests: XCTestCase {
         e.resumeTask(at(20, 13))
         _ = e.tick(at(20, 23))
         XCTAssertFalse(e.canDoNow, "not without an answer")
-        XCTAssertNil(e.park("Other"))
+        XCTAssertNil(e.park("Other", at(20, 23)))
     }
 
     func testEditingAndMoving() {

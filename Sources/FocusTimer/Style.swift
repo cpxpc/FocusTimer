@@ -22,19 +22,24 @@ extension Color {
 /// The main action is solid ink; everything else is plain text until the pointer is over it.
 struct QuietButton: ButtonStyle {
     var solid = false
+    /// Narrower, so three fit side by side in the popover.
+    var compact = false
 
-    func makeBody(configuration: Configuration) -> some View { Label(configuration: configuration, solid: solid) }
+    func makeBody(configuration: Configuration) -> some View {
+        Label(configuration: configuration, solid: solid, compact: compact)
+    }
 
     private struct Label: View {
         let configuration: Configuration
         let solid: Bool
+        let compact: Bool
         @State private var over = false
 
         var body: some View {
             configuration.label
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: compact ? 13 : 14, weight: .medium)).lineLimit(1).fixedSize()
                 .foregroundStyle(solid ? Color.paper : .ink)
-                .padding(.horizontal, solid ? 28 : 16).frame(height: 36)
+                .padding(.horizontal, compact ? (solid ? 16 : 10) : solid ? 28 : 16).frame(height: compact ? 32 : 36)
                 .background(solid ? Color.ink : .ink.opacity(over ? 0.1 : 0.05), in: .capsule)
                 .opacity(configuration.isPressed ? 0.6 : 1)
                 .contentShape(.capsule)

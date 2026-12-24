@@ -21,7 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var statusItem: NSStatusItem!
     private var window: NSWindow?
     private var settings: NSWindow?
-    private var shown: (icon: MenuBarIcon, text: String?, title: String)?
+    private var shown: MenuBarLabel?
+    private var keys: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -35,21 +36,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
         model.onStatus = { [weak self] in self?.updateStatusItem($0) }
         model.openSettings = { [weak self] in self?.showSettings() }
+        model.inFront = { [weak self] in
+            guard let self, NSApp.isActive else { return false }
+            return popover.isShown || window?.isKeyWindow == true
+        }
+        keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            MainActor.assumeIsolated { self?.handled(e) == true } ? nil : e
+        }
         model.start()
         showWindow()
     }
 
-    private func updateStatusItem(_ status: Status) {
-        let label = menuBarLabel(for: status)
-        guard let button = statusItem.button, shown == nil || shown! != (label.icon, label.text, status.title) else { return }
+    /// Keys for the task view, in the window's Today page and the popover.
+    private func handled(_ e: NSEvent) -> Bool {
+        let inPopover = popover.isShown && e.window === popover.contentViewController?.view.window
+        guard model.mode == .tasks, let w = e.window, w.attachedSheet == nil,
+              inPopover || w === window && model.page == .today else { return false }
+        let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
+        if let editor = w.firstResponder as? NSTextView {
+            // Option-Up and Option-Down move the row being edited, unless an input method is composing.
+            guard mods == .option, !editor.hasMarkedText(), let id = model.editingTask,
+                  let step = [126: -1, 125: 1][Int(e.keyCode)] else { return false }
+            model.moveTask(id, by: step)
+            return true
+        }
+        guard mods.isEmpty, let key = e.charactersIgnoringModifiers?.lowercased() else { return false }
+        switch key {
+        case "n":
+            guard let field = TaskField.find(in: w.contentView) else { return false }
+            return w.makeFirstResponder(field)
+        case "\u{1B}":
+            inPopover ? popover.performClose(nil) : w.performClose(nil)
+            return true
+        default:
+            // Holding a key down must not press a button twice.
+            return e.isARepeat && ["\r", " ", "a", "p"].contains(key) || model.taskKey(key)
+        }
+    }
+
+    private func updateStatusItem(_ label: MenuBarLabel) {
+        guard let button = statusItem.button, shown != label else { return }
         if shown?.icon != label.icon { button.image = label.icon.image }
         // Fixed-width digits keep neighbouring menu bar items still as the time changes.
         button.attributedTitle = NSAttributedString(string: label.text.map { " " + $0 } ?? "", attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular),
         ])
-        button.toolTip = status.title
-        button.setAccessibilityLabel([status.title, label.text].compactMap { $0 }.joined(separator: ", "))
-        shown = (label.icon, label.text, status.title)
+        button.toolTip = label.title
+        button.setAccessibilityLabel([label.title, label.text].compactMap { $0 }.joined(separator: ", "))
+        shown = label
     }
 
     @objc private func togglePopover() {

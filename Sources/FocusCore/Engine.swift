@@ -3,7 +3,8 @@ import Foundation
 public enum Tune: Sendable { case focus, rest, done, start }
 
 public struct Alert: Equatable, Sendable {
-    public var tune: Tune
+    /// Nil makes no sound.
+    public var tune: Tune?
     public var message: String
 }
 
@@ -110,7 +111,12 @@ public struct Engine {
 
     /// Replaces everything with imported data, paused.
     public mutating func load(_ d: AppData, now: Date) {
+        // A file without tasks, such as the web page's, leaves the tasks here alone.
+        let kept = d.todo == TaskData() ? data.todo : nil
+        if kept != nil { dropSession() }
+        let tasks = kept == nil ? d.todo : data.todo
         data = d
+        data.todo = tasks
         dropSession()
         data.on = false
         data.lend = nil
