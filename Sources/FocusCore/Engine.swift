@@ -30,6 +30,8 @@ public struct DayStat: Identifiable, Equatable, Sendable {
     public var id: String
     public var label: String
     public var focus, planned, lent, repaid: Double
+    /// The part of `focus` spent in task sessions.
+    public var tasks: Double
     public var hours: [Double]
 }
 
@@ -38,7 +40,7 @@ public struct Engine {
     /// Lent focus time is owed back at this rate.
     public static let lendRate = 1.5
 
-    public private(set) var data: AppData
+    public internal(set) var data: AppData
     public private(set) var schedule: Schedule
     public private(set) var days: Days
     private var lastKey: String?
@@ -109,6 +111,7 @@ public struct Engine {
     /// Replaces everything with imported data, paused.
     public mutating func load(_ d: AppData, now: Date) {
         data = d
+        dropSession()
         data.on = false
         data.lend = nil
         data.repay = nil
@@ -158,20 +161,24 @@ public struct Engine {
     }
 
     private func canLend(_ p: Phase, _ t: Date) -> Bool {
-        data.on && p.kind == .focus && data.lend == nil && data.repay == nil && p.end.timeIntervalSince(t) >= 60
+        !clockSuspended && data.on && p.kind == .focus && data.lend == nil && data.repay == nil && p.end.timeIntervalSince(t) >= 60
     }
 
     private func canRepay(_ p: Phase) -> Bool {
-        data.debt >= 1 && data.repay == nil && data.lend == nil && p.kind == .off && p.next != nil
+        !clockSuspended && data.debt >= 1 && data.repay == nil && data.lend == nil && p.kind == .off && p.next != nil
     }
 
     // MARK: Time
 
     /// Accounts for time up to `now` and reports what changed.
     public mutating func tick(_ now: Date) -> [Alert] {
+        var alerts = advanceTasks(now).map { [$0] } ?? []
         settle(now)
+        guard !clockSuspended else {
+            lastKey = nil // The clock carries on without announcing what it missed.
+            return alerts
+        }
         let p = schedule.phase(at: now)
-        var alerts: [Alert] = []
         if let l = data.lend, now >= l.e {
             data.lend = nil
             alerts.append(Alert(tune: .focus, message: "Back to focus."))
@@ -198,10 +205,10 @@ public struct Engine {
 
     /// Credits the time since the last call to focus, lent or repaid totals.
     /// Splits at every phase change and hour, so long gaps (sleep, a quit app) land in the right place.
-    private mutating func settle(_ now: Date) {
+    mutating func settle(_ now: Date) {
         var t = data.last ?? now
         data.last = now
-        guard now > t, data.on || data.repay != nil else { return }
+        guard !clockSuspended, now > t, data.on || data.repay != nil else { return }
         t = max(t, now - 40 * 86400)
         var touched: [String: Date] = [:]
         while t < now {
@@ -295,7 +302,7 @@ public struct Engine {
             let r = data.days[key] ?? DayRecord()
             let c = days.calendar.dateComponents([.month, .day], from: date)
             return DayStat(id: key, label: back == 0 ? "Today" : "\(c.month!)/\(c.day!)",
-                           focus: r.f, planned: plan(key, date), lent: r.l, repaid: r.r, hours: r.h)
+                           focus: r.f, planned: plan(key, date), lent: r.l, repaid: r.r, tasks: r.k ?? 0, hours: r.h)
         }
     }
 

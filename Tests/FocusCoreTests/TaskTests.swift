@@ -1,0 +1,497 @@
+import Foundation
+import XCTest
+@testable import FocusCore
+
+final class TaskTests: XCTestCase {
+    // Thursday 2026-12-17, focus hours 09:00–12:30 and 14:00–18:30, 28 + 2.
+    private let days = Days(timeZone: TimeZone(identifier: "Asia/Shanghai")!)
+    private let today = "2026-12-17"
+
+    private func at(_ h: Int, _ m: Int, _ s: Int = 0, day: Int = 17) -> Date {
+        days.calendar.date(from: DateComponents(year: 2026, month: 12, day: day, hour: h, minute: m, second: s))!
+    }
+
+    /// Tasks A, B, C of 10 minutes each.
+    private func engine(_ count: Int = 2, started: Date? = nil) -> Engine {
+        var e = Engine(data: AppData(since: today), days: days)
+        for n in ["A", "B", "C", "D"].prefix(count) { e.addTask(n) }
+        if let started { XCTAssertTrue(e.startSession(started)) }
+        return e
+    }
+
+    private func state(_ e: Engine) -> TaskRun.State? { e.data.todo.run?.state }
+    private func focus(_ e: Engine, _ key: String? = nil) -> Double { e.data.days[key ?? today]?.f ?? 0 }
+    private func names(_ e: Engine) -> [String] { e.data.todo.run?.sits.map(\.name) ?? [] }
+
+    // MARK: Time
+
+    func testFinishEarlyThenNextStartsAfterTheGap() {
+        var e = engine(started: at(20, 0))
+        XCTAssertEqual(e.taskStatus(at(20, 4)).title, "Focus until 20:10")
+        e.finishTask(at(20, 4))
+        XCTAssertEqual(e.taskStatus(at(20, 4)).title, "Next in 8")
+        XCTAssertEqual(e.tick(at(20, 4, 7)), [])
+        XCTAssertEqual(e.tick(at(20, 4, 8)), [Alert(tune: .focus, message: "Now: B")])
+        e.finishTask(at(20, 5, 8))
+        XCTAssertEqual(state(e), .over)
+        XCTAssertEqual(focus(e), 300, accuracy: 0.01, "the gap isn't counted")
+        XCTAssertEqual(e.data.days[today]!.k!, 300, accuracy: 0.01)
+        XCTAssertEqual(e.taskStatus(at(20, 6)).headline, "5 min")
+        XCTAssertEqual(e.data.todo.log.map(\.out), [.done, .done])
+        XCTAssertTrue(e.data.todo.list.isEmpty)
+    }
+
+    func testFinishExactlyOnTime() {
+        var e = engine(1, started: at(20, 0))
+        e.finishTask(at(20, 10))
+        XCTAssertEqual(focus(e), 600, accuracy: 0.01)
+        XCTAssertEqual(e.data.todo.log[0].over, 0)
+    }
+
+    func testAnswerWithinFiveMinutesCountsTheExtraTimeForEveryButton() {
+        let answers: [(inout Engine, Date) -> Void] = [
+            { $0.finishTask($1) }, { $0.parkTask($1) }, { $0.addTime($1) }, { $0.endSession($1) },
+        ]
+        for answer in answers {
+            var e = engine(started: at(20, 0))
+            XCTAssertEqual(e.tick(at(20, 10)), [Alert(tune: .focus, message: "Time's up: A")])
+            XCTAssertEqual(e.taskStatus(at(20, 12)).headline, "+02:00")
+            XCTAssertEqual(e.taskStatus(at(20, 12)).title, "Time's up, parks at +05:00")
+            _ = e.tick(at(20, 12))
+            XCTAssertEqual(focus(e), 600, accuracy: 0.01, "held until there is an answer")
+            answer(&e, at(20, 12))
+            XCTAssertEqual(focus(e), 720, accuracy: 0.01)
+            XCTAssertEqual(e.data.todo.run!.sits[0].over, 120, accuracy: 0.01)
+        }
+    }
+
+    func testAddTimeKeepsThePlan() {
+        var e = engine(1, started: at(20, 0))
+        e.addTime(at(20, 5))
+        XCTAssertEqual(e.taskStatus(at(20, 5)).title, "Focus until 20:15")
+        _ = e.tick(at(20, 17))
+        e.addTime(at(20, 17))
+        XCTAssertEqual(e.taskStatus(at(20, 17)).title, "Focus until 20:22")
+        e.finishTask(at(20, 20))
+        XCTAssertEqual(e.data.todo.log[0].plan, 10)
+        XCTAssertEqual(e.data.todo.log[0].sec, 1200, accuracy: 0.01)
+    }
+
+    private func unanswered() -> Engine {
+        var e = engine(started: at(20, 0))
+        _ = e.tick(at(20, 10))
+        XCTAssertEqual(e.tick(at(20, 15)), [Alert(tune: .rest, message: "No answer, so it is parked: A")])
+        XCTAssertEqual(e.tick(at(20, 40)), [], "nothing else starts")
+        XCTAssertEqual(state(e), .noAnswer)
+        XCTAssertEqual(e.taskStatus(at(20, 40)).title, "Parked at 20:15")
+        XCTAssertEqual(e.taskStatus(at(20, 40)).headline, "+05:00")
+        XCTAssertEqual(focus(e), 600, accuracy: 0.01)
+        return e
+    }
+
+    func testNoAnswerThenDone() {
+        var e = unanswered()
+        e.finishTask(at(20, 40))
+        XCTAssertEqual(focus(e), 600, accuracy: 0.01)
+        XCTAssertEqual(e.data.todo.log[0].out, .done)
+        XCTAssertEqual(state(e), .between)
+    }
+
+    func testNoAnswerThenStillOnIt() {
+        var e = unanswered()
+        XCTAssertEqual(e.taskStatus(at(20, 40)).stillAdds, 30)
+        e.stillOnIt(at(20, 40))
+        XCTAssertEqual(focus(e), 2400, accuracy: 0.01)
+        XCTAssertEqual(e.taskStatus(at(20, 40)).title, "Focus until 20:45")
+    }
+
+    func testStillOnItEndsAnHourAfterParking() {
+        var e = unanswered()
+        XCTAssertNotNil(e.taskStatus(at(21, 14, 59)).stillAdds)
+        XCTAssertNil(e.taskStatus(at(21, 15)).stillAdds)
+        e.stillOnIt(at(21, 15))
+        XCTAssertEqual(state(e), .noAnswer)
+        XCTAssertEqual(focus(e), 600, accuracy: 0.01)
+    }
+
+    func testNoAnswerThenIWasnt() {
+        var e = unanswered()
+        e.endSession(at(20, 40))
+        XCTAssertEqual(state(e), .noAnswer, "it needs an answer first")
+        e.parkTask(at(20, 40))
+        XCTAssertEqual(focus(e), 600, accuracy: 0.01)
+        XCTAssertEqual(e.later.map(\.name), ["A"])
+        XCTAssertEqual(e.data.todo.log[0].out, .parked)
+    }
+
+    func testPausedTimeIsNotCounted() {
+        var e = engine(1, started: at(20, 0))
+        e.pauseTask(at(20, 3))
+        _ = e.tick(at(20, 30))
+        XCTAssertEqual(e.taskStatus(at(20, 30)).headline, "07:00")
+        e.resumeTask(at(20, 30))
+        e.finishTask(at(20, 31))
+        XCTAssertEqual(focus(e), 240, accuracy: 0.01)
+    }
+
+    func testWaitStaysOnTheNextTask() {
+        var e = engine(started: at(20, 0))
+        e.finishTask(at(20, 1))
+        e.waitBetween(at(20, 1, 3))
+        XCTAssertEqual(e.tick(at(20, 5)), [])
+        XCTAssertEqual(e.taskStatus(at(20, 5)).task, "B")
+        XCTAssertEqual(state(e), .paused)
+    }
+
+    func testParkedTaskComesBackWithTheTimeItHadLeft() {
+        var e = engine(1, started: at(20, 0))
+        e.parkTask(at(20, 4))
+        XCTAssertEqual(state(e), .over)
+        e.planNext(at(20, 5))
+        let id = e.later[0].id
+        e.setPicked(id, true)
+        XCTAssertEqual(e.taskStatus(at(20, 5)).title, "1 task, ends 20:11")
+        e.startSession(at(20, 5))
+        _ = e.tick(at(20, 11))
+        e.parkTask(at(20, 11))
+        e.planNext(at(20, 12))
+        e.setPicked(id, true)
+        XCTAssertEqual(e.data.todo.list[0].left, 600, accuracy: 0.01, "none was left, so the default")
+        XCTAssertEqual(e.data.todo.list[0].plan, 10)
+    }
+
+    func testEndSessionMovesUnfinishedTasksToLaterInOrder() {
+        var e = engine(4, started: at(20, 0))
+        XCTAssertEqual(e.later.map(\.name), ["D"])
+        e.finishTask(at(20, 2))
+        e.endSession(at(20, 3))
+        XCTAssertEqual(e.later.map(\.name), ["B", "C", "D"])
+        XCTAssertEqual(e.data.todo.log.map(\.name), ["A"], "tasks never started have no history")
+        XCTAssertEqual(e.data.todo.run!.sits.map(\.out), [.done, .unfinished, .unfinished])
+    }
+
+    func testAcrossMidnight() {
+        var e = engine(1, started: at(23, 55))
+        _ = e.tick(at(0, 7, day: 18))
+        e.finishTask(at(0, 7, day: 18))
+        XCTAssertEqual(focus(e), 300, accuracy: 0.01)
+        XCTAssertEqual(focus(e, "2026-12-18"), 420, accuracy: 0.01)
+        XCTAssertEqual(e.data.days["2026-12-18"]!.h[0], 420, accuracy: 0.01)
+        XCTAssertEqual(e.series(2, now: at(1, 0, day: 18)).map(\.tasks).reduce(0, +), 720, accuracy: 0.01)
+    }
+
+    // MARK: Sleep and quitting
+
+    func testSleepPausesARunningTaskAtThatMoment() {
+        var e = engine(1, started: at(20, 0))
+        e.sleep(at(20, 2))
+        e.wake(at(23, 0))
+        XCTAssertEqual(e.tick(at(23, 0)), [])
+        XCTAssertEqual(state(e), .paused)
+        XCTAssertEqual(e.taskStatus(at(23, 0)).headline, "08:00")
+        XCTAssertEqual(focus(e), 120, accuracy: 0.01)
+        e.resumeTask(at(23, 1))
+        XCTAssertEqual(e.taskStatus(at(23, 1)).title, "Focus until 23:09")
+    }
+
+    func testSleepWhileOverTimeKeepsOnlyTheTimeAwake() {
+        var e = engine(1, started: at(20, 0))
+        _ = e.tick(at(20, 12))
+        e.sleep(at(20, 12))
+        _ = e.tick(at(22, 0))
+        XCTAssertEqual(state(e), .paused)
+        XCTAssertEqual(e.taskStatus(at(22, 0)).headline, "+02:00")
+        var done = e
+        done.finishTask(at(22, 0))
+        XCTAssertEqual(focus(done), 720, accuracy: 0.01)
+        e.resumeTask(at(22, 0))
+        XCTAssertEqual(state(e), .timesUp)
+        _ = e.tick(at(22, 3))
+        XCTAssertEqual(state(e), .noAnswer, "parks after five minutes awake")
+        e.finishTask(at(22, 4))
+        XCTAssertEqual(focus(e), 600, accuracy: 0.01)
+    }
+
+    func testSleepBetweenTasksStartsNothing() {
+        var e = engine(started: at(20, 0))
+        e.finishTask(at(20, 1))
+        e.sleep(at(20, 1, 2))
+        XCTAssertEqual(e.tick(at(20, 1, 9)), [])
+        XCTAssertEqual(state(e), .paused)
+    }
+
+    func testSleepWithNoAnswerLeavesOutTheTimeAsleep() {
+        var e = unanswered()
+        e.sleep(at(20, 20))
+        _ = e.tick(at(20, 21))
+        e.wake(at(20, 50))
+        XCTAssertEqual(e.taskStatus(at(20, 52)).stillAdds, 12)
+        e.stillOnIt(at(20, 52))
+        XCTAssertEqual(focus(e), 600 + 12 * 60, accuracy: 0.01)
+    }
+
+    func testQuitIsReplayedAndNothingNewStarts() throws {
+        var e = engine(started: at(20, 0))
+        _ = e.tick(at(20, 2))
+        e = Engine(data: try AppData.decode(e.data.encoded()), days: days)
+        XCTAssertEqual(e.tick(at(21, 0)).count, 1, "only the last change is announced")
+        XCTAssertEqual(state(e), .noAnswer)
+        XCTAssertEqual(e.taskStatus(at(21, 0)).title, "Parked at 20:15")
+
+        e = engine(started: at(20, 0))
+        e.finishTask(at(20, 1))
+        e = Engine(data: try AppData.decode(e.data.encoded()), days: days)
+        XCTAssertEqual(e.tick(at(21, 0)), [])
+        XCTAssertEqual(state(e), .paused)
+    }
+
+    // MARK: Next to the clock
+
+    func testClockWaitsDuringASessionAndItsBreak() {
+        var e = engine(1)
+        e.toggle(at(9, 0))
+        _ = e.tick(at(9, 20))
+        e.startSession(at(9, 20))
+        XCTAssertFalse(e.lend(minutes: 5, at(9, 21)))
+        XCTAssertEqual(e.tick(at(9, 28)), [], "the scheduled break waits")
+        e.finishTask(at(9, 29))
+        XCTAssertEqual(focus(e), 29 * 60, accuracy: 0.01)
+        XCTAssertEqual(e.scheduledBreakEnd(at(9, 29)), at(9, 30))
+        e.startBreak(at(9, 29))
+        XCTAssertEqual(e.taskStatus(at(9, 29)).title, "Break until 09:30")
+        XCTAssertEqual(e.tick(at(9, 30)), [Alert(tune: .focus, message: "Break's over.")])
+        XCTAssertNil(e.data.todo.run)
+        _ = e.tick(at(9, 40))
+        XCTAssertEqual(focus(e), 39 * 60, accuracy: 0.01, "the clock carries on")
+        XCTAssertEqual(e.data.days[today]!.k!, 9 * 60, accuracy: 0.01)
+    }
+
+    func testClockPicksUpFromTheEndOfABreakMissedWhileQuit() {
+        var e = engine(1)
+        e.toggle(at(9, 0))
+        e.startSession(at(9, 0))
+        e.finishTask(at(9, 5))
+        e.startBreak(at(9, 5))
+        _ = e.tick(at(9, 20))
+        XCTAssertEqual(focus(e), 15 * 60, accuracy: 0.01, "09:00–09:05 on the task, 09:10–09:20 on the clock")
+    }
+
+    func testNoSessionWhileBorrowing() {
+        var e = engine(1)
+        e.toggle(at(9, 0))
+        e.lend(minutes: 5, at(9, 1))
+        XCTAssertFalse(e.startSession(at(9, 2)))
+        _ = e.tick(at(9, 6))
+        XCTAssertTrue(e.startSession(at(9, 6)))
+    }
+
+    // MARK: Adding and the limit
+
+    func testLimitIsOnTasksTakenUp() {
+        var e = engine(4, started: at(20, 0))
+        XCTAssertEqual(names(e), ["A", "B", "C"])
+        e.finishTask(at(20, 1))
+        e.addTask("E")
+        XCTAssertEqual(e.later.map(\.name), ["D", "E"], "a finished task keeps its place")
+        XCTAssertTrue(e.setPicked(e.data.todo.run!.sits[2].task, false))
+        XCTAssertTrue(e.setPicked(e.later.first { $0.name == "E" }!.id, true))
+        XCTAssertEqual(names(e), ["A", "B", "E"])
+    }
+
+    func testDoNowComesBackToTheFirstTask() {
+        var e = engine(started: at(20, 0))
+        XCTAssertTrue(e.doNow("Quick", minutes: 2, at(20, 4)))
+        XCTAssertEqual(names(e), ["Quick", "A", "B"])
+        e.finishTask(at(20, 5))
+        XCTAssertEqual(e.taskStatus(at(20, 5)).title, "Back in 8")
+        XCTAssertEqual(e.taskStatus(at(20, 5)).headline, "06:00")
+        _ = e.tick(at(20, 5, 8))
+        XCTAssertEqual(e.taskStatus(at(20, 5, 8)).task, "A")
+        XCTAssertEqual(focus(e), 300, accuracy: 0.01)
+    }
+
+    func testDoNowAtTheLimit() {
+        var e = engine(3, started: at(20, 0))
+        XCTAssertEqual(e.displaced?.name, "C")
+        XCTAssertTrue(e.doNow("Quick", at(20, 1)))
+        XCTAssertEqual(names(e), ["Quick", "A", "B"])
+        XCTAssertEqual(e.later.map(\.name), ["C"])
+
+        e = engine(3, started: at(20, 0))
+        e.finishTask(at(20, 1))
+        e.resumeTask(at(20, 1))
+        e.finishTask(at(20, 2))
+        e.resumeTask(at(20, 2))
+        XCTAssertFalse(e.canDoNow, "every task has been started")
+        XCTAssertFalse(e.doNow("Quick", at(20, 3)))
+        XCTAssertNotNil(e.park("Quick"))
+        XCTAssertTrue(e.later[0].up)
+    }
+
+    func testDoNowWhileOverTime() {
+        var e = engine(1, started: at(20, 0))
+        _ = e.tick(at(20, 12))
+        XCTAssertTrue(e.doNow("Quick", at(20, 12)))
+        XCTAssertEqual(state(e), .running)
+        XCTAssertEqual(focus(e), 720, accuracy: 0.01)
+        e.finishTask(at(20, 13))
+        XCTAssertEqual(e.taskStatus(at(20, 13)).headline, "05:00")
+        e.resumeTask(at(20, 13))
+        _ = e.tick(at(20, 23))
+        XCTAssertFalse(e.canDoNow, "not without an answer")
+        XCTAssertNil(e.park("Other"))
+    }
+
+    func testEditingAndMoving() {
+        var e = engine(4)
+        let ids = e.data.todo.list.map(\.id)
+        e.moveTask(ids[2], by: -1)
+        XCTAssertEqual(e.data.todo.pick, [ids[0], ids[2], ids[1]])
+        e.setMinutes(ids[0], 25)
+        e.renameTask(ids[0], " Write ")
+        e.startSession(at(20, 0))
+        XCTAssertEqual(e.data.todo.run!.sits[0].plan, 25)
+        XCTAssertEqual(names(e), ["Write", "C", "B"])
+        e.setMinutes(ids[0], 1)
+        XCTAssertEqual(e.taskStatus(at(20, 0)).headline, "25:00", "only adding time changes a started task")
+        e.moveTask(ids[2], by: -1)
+        e.moveTask(ids[2], by: 1)
+        XCTAssertEqual(names(e), ["Write", "B", "C"])
+        e.deleteTask(ids[0])
+        e.deleteTask(ids[1])
+        XCTAssertEqual(names(e), ["Write", "C"])
+        e.addTask("E"); e.addTask("F")
+        XCTAssertEqual(e.later.map(\.name), ["D", "F"])
+        e.moveTask(ids[3], by: 1)
+        XCTAssertEqual(e.later.map(\.name), ["F", "D"])
+    }
+
+    func testUsualMinutes() {
+        var e = engine(0)
+        var t = at(19, 0)
+        for m in [10, 18] {
+            XCTAssertNil(e.usualMinutes("Mail"))
+            e.addTask("Mail", minutes: 30)
+            e.startSession(t)
+            e.finishTask(t + Double(m) * 60)
+            e.planNext(t + 1800)
+            t += 3600
+        }
+        XCTAssertEqual(e.usualMinutes(" mail"), 14)
+        e.addTask("MAIL")
+        XCTAssertEqual(e.data.todo.list[0].plan, 14)
+    }
+
+    func testParsingMinutes() {
+        let cases: [(String, String, Int?)] = [
+            ("Reply to Ming 10", "Reply to Ming", 10), ("Call mum 5m", "Call mum", 5), ("Call mum 5 Min", "Call mum", 5),
+            ("回复小明 10分钟", "回复小明", 10), ("回复小明10分钟", "回复小明", 10), ("回复小明10", "回复小明10", nil),
+            ("Version 1.2", "Version 1.2", nil), ("Fix bug #14", "Fix bug #14", nil), ("Read chapter 5 10", "Read chapter 5", 10),
+            ("Watch 180", "Watch", 180), ("Call room 404", "Call room 404", nil), ("Wait 0", "Wait 0", nil),
+            ("Buy AA5m", "Buy AA5m", nil), ("10", "10", nil), ("  Tidy  ", "Tidy", nil), ("", "", nil),
+        ]
+        for (text, name, minutes) in cases {
+            let r = parseTask(text)
+            XCTAssertEqual(r.name, name, text)
+            XCTAssertEqual(r.minutes, minutes, text)
+        }
+    }
+
+    // MARK: Files
+
+    func testOldFileLoads() throws {
+        let old = #"{"v":2,"profs":[{"id":1,"name":"Workday","focus":28,"brk":2,"sess":[]}],"days":{"2026-12-16":{"f":60,"h":[],"l":0,"r":0}}}"#
+        let d = try AppData.decode(Data(old.utf8))
+        XCTAssertEqual(d.todo, TaskData())
+        XCTAssertFalse(d.tasksUnreadable)
+        XCTAssertNil(d.days["2026-12-16"]!.k)
+    }
+
+    func testDamagedTasksLeaveTheRestReadable() throws {
+        var e = engine(1)
+        e.toggle(at(9, 0))
+        _ = e.tick(at(9, 10))
+        var json = try JSONSerialization.jsonObject(with: e.data.encoded()) as! [String: Any]
+        json["todo"] = ["list": "nope"]
+        let d = try AppData.decode(JSONSerialization.data(withJSONObject: json))
+        XCTAssertTrue(d.tasksUnreadable)
+        XCTAssertEqual(d.days[today]!.f, 600, accuracy: 0.01)
+    }
+
+    func testImportEndsTheSession() throws {
+        var e = engine(started: at(20, 0))
+        _ = e.tick(at(20, 3))
+        var other = engine(0)
+        other.load(try AppData.decode(e.data.encoded()), now: at(21, 0))
+        XCTAssertNil(other.data.todo.run)
+        XCTAssertEqual(other.later.map(\.name), ["A", "B"])
+        XCTAssertEqual(other.data.todo.log.map(\.sec), [180])
+    }
+
+    // MARK: Nothing lost, nothing twice
+
+    /// Random actions at random moments. One copy ticks every few seconds and is saved and reloaded; the other only
+    /// hears about the actions. Both must agree, and the day totals must equal the time recorded on tasks.
+    func testRandomSessionsAddUp() throws {
+        var rng = Seeded(state: 7)
+        for round in 0..<150 {
+            var often = engine(4), rarely = often, t = at(22, 0)
+            if round % 2 == 0 { often.toggle(t); rarely.toggle(t) }
+            for _ in 0..<40 {
+                let next = t + Double(Int.random(in: 1...400, using: &rng))
+                let action = Int.random(in: 0...13, using: &rng)
+                while t + 3 < next {
+                    t += 3
+                    _ = often.tick(t)
+                }
+                t = next
+                if action == 0 { often = Engine(data: try AppData.decode(often.data.encoded()), days: days) }
+                // A gap between tasks ends differently when nobody ticks, so follow it closely in both.
+                rarely = rarely.data.todo.run?.state == .between ? often : rarely
+                for sparse in [false, true] {
+                    var e = sparse ? rarely : often
+                    switch action {
+                    case 1: e.pauseTask(t)
+                    case 2: e.resumeTask(t)
+                    case 3: e.finishTask(t)
+                    case 4: e.parkTask(t)
+                    case 5: e.addTime(t)
+                    case 6: _ = e.tick(t); e.stillOnIt(t)
+                    case 7: _ = e.tick(t); e.endSession(t)
+                    case 8: e.doNow("x", minutes: 3, t)
+                    case 9: _ = e.tick(t); e.sleep(t)
+                    case 10: e.startBreak(t)
+                    case 11: _ = e.tick(t); e.planNext(t)
+                    default:
+                        _ = e.tick(t)
+                        for i in e.later.prefix(3) { e.setPicked(i.id, true) }
+                        e.startSession(t)
+                    }
+                    _ = e.tick(t)
+                    if sparse { rarely = e } else { often = e }
+                }
+                let a = often.data, b = rarely.data
+                XCTAssertEqual(a.todo.run?.state, b.todo.run?.state, "round \(round) action \(action)")
+                let total = { (d: AppData) in d.days.values.reduce(0) { $0 + $1.f } }
+                XCTAssertEqual(total(a), total(b), accuracy: 0.1, "round \(round) action \(action)")
+                let onTasks = a.days.values.reduce(0) { $0 + ($1.k ?? 0) }
+                let recorded = a.todo.log.reduce(0) { $0 + $1.sec }
+                    + (a.todo.run?.sits.filter { $0.out == nil }.reduce(0) { $0 + $1.sec } ?? 0)
+                XCTAssertEqual(onTasks, recorded, accuracy: 0.1, "round \(round) action \(action)")
+                XCTAssertLessThanOrEqual(total(a), t.timeIntervalSince(at(22, 0)) + 0.1)
+                for r in a.days.values { XCTAssertEqual(r.h.reduce(0, +), r.f, accuracy: 0.1) }
+            }
+        }
+    }
+}
+
+private struct Seeded: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+}

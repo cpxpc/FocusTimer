@@ -127,6 +127,8 @@ public struct DayRecord: Codable, Equatable, Sendable {
     public var r = 0.0
     /// Focused, by hour of day.
     public var h = [Double](repeating: 0, count: 24)
+    /// The part of `f` that was spent in task sessions.
+    public var k: Double?
 
     public init() {}
 
@@ -137,6 +139,7 @@ public struct DayRecord: Codable, Equatable, Sendable {
         l = try c.decodeIfPresent(Double.self, forKey: .l) ?? 0
         r = try c.decodeIfPresent(Double.self, forKey: .r) ?? 0
         if let hours = try? c.decode([Double].self, forKey: .h), hours.count == 24 { h = hours }
+        k = try? c.decodeIfPresent(Double.self, forKey: .k)
     }
 }
 
@@ -156,6 +159,14 @@ public struct AppData: Codable, Equatable, Sendable {
     public var snd = true
     public var range = 7
     public var since: String
+    public var todo = TaskData()
+    /// Set when the file held task data that could not be read. The rest of the file is still used.
+    public private(set) var tasksUnreadable = false
+
+    // The page keeps keys it doesn't know, so `todo` survives a trip through it.
+    private enum CodingKeys: String, CodingKey {
+        case v, profs, pid, on, last, lend, repay, debt, days, task, snd, range, since, todo
+    }
 
     public init(since: String) { self.since = since }
 
@@ -180,6 +191,11 @@ public struct AppData: Codable, Equatable, Sendable {
         range = try c.decodeIfPresent(Int.self, forKey: .range) ?? 7
         if ![7, 14, 30].contains(range) { range = 7 }
         since = try c.decodeIfPresent(String.self, forKey: .since) ?? days.keys.min() ?? Days().key(Date())
+        do {
+            todo = try c.decodeIfPresent(TaskData.self, forKey: .todo) ?? TaskData()
+        } catch {
+            tasksUnreadable = true
+        }
     }
 
     public static func decode(_ json: Data) throws -> AppData {

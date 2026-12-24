@@ -1,0 +1,647 @@
+import Foundation
+
+// Task sessions: a few registered tasks worked through one at a time, each with its own time.
+// Like the clock, everything follows from saved moments, so any gap can be replayed.
+
+public struct TaskItem: Codable, Equatable, Identifiable, Sendable {
+    public var id: Int
+    public var name: String
+    /// Minutes first planned. Adding time doesn't change it, so estimates stay honest.
+    public var plan: Int
+    /// Seconds allowed so far, including time added.
+    public var limit: Double
+    /// Seconds counted so far, over every session.
+    public var used = 0.0
+    /// It came up in the middle of a session.
+    public var up = false
+
+    public var left: Double { max(0, limit - used) }
+}
+
+/// One task's part in one session. Ended ones that were started make up the history.
+public struct Sitting: Codable, Equatable, Sendable {
+    public enum Outcome: String, Codable, Sendable { case done, parked, unfinished }
+    public var task: Int
+    public var name: String
+    public var plan: Int
+    public var up = false
+    /// Nil until work on it starts.
+    public var start: Date?
+    public var end: Date?
+    /// Seconds counted, and the part of them that came after time was up.
+    public var sec = 0.0
+    public var over = 0.0
+    /// Nil while the task is still open.
+    public var out: Outcome?
+}
+
+public struct TaskRun: Codable, Equatable, Sendable {
+    public enum State: String, Codable, Sendable { case running, paused, timesUp, noAnswer, between, over, rest }
+    public var state: State
+    /// The moment up to which running time is counted, or when the state began.
+    public var at: Date
+    /// In order. The first open one is the current task.
+    public var sits: [Sitting]
+    /// Time past the limit that has not been answered for, besides what has passed since `at`.
+    public var pending: [Span] = []
+    public var parked: Date?
+    /// The Mac went to sleep without an answer, so time since `at` isn't work.
+    public var asleep = false
+    public var until: Date?
+}
+
+public struct TaskSettings: Codable, Equatable, Sendable {
+    /// Minutes for a new task.
+    public var minutes = 10
+    /// Tasks in a session.
+    public var most = 3
+    /// Minutes over before a task is parked.
+    public var over = 5
+
+    public init() {}
+
+    var clamped: TaskSettings {
+        var s = self
+        s.minutes = min(180, max(1, minutes))
+        s.most = min(10, max(1, most))
+        s.over = min(60, max(1, over))
+        return s
+    }
+}
+
+public struct TaskData: Codable, Equatable, Sendable {
+    public enum Mode: String, Codable, Sendable { case clock, tasks }
+    public var mode = Mode.clock
+    /// Every open task, in order.
+    public var list: [TaskItem] = []
+    /// Tasks chosen for the next session, in order.
+    public var pick: [Int] = []
+    public var run: TaskRun?
+    public var log: [Sitting] = []
+    public var set = TaskSettings()
+
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(Mode.self, forKey: .mode) ?? .clock
+        var seen = Set<Int>()
+        list = try c.decodeIfPresent([TaskItem].self, forKey: .list) ?? []
+        list = list.filter { seen.insert($0.id).inserted }
+        var picked = Set<Int>()
+        pick = try c.decodeIfPresent([Int].self, forKey: .pick) ?? []
+        pick = pick.filter { seen.contains($0) && picked.insert($0).inserted }
+        run = try c.decodeIfPresent(TaskRun.self, forKey: .run)
+        log = try c.decodeIfPresent([Sitting].self, forKey: .log) ?? []
+        set = (try c.decodeIfPresent(TaskSettings.self, forKey: .set) ?? TaskSettings()).clamped
+        if let r = run {
+            let open = r.sits.filter { $0.out == nil }
+            let ended = r.state == .over || r.state == .rest
+            if ended != open.isEmpty || !open.allSatisfy({ seen.contains($0.task) }) { run = nil }
+        }
+    }
+}
+
+/// What a task session shows right now.
+public struct TaskStatus: Equatable, Sendable {
+    public enum State: Sendable { case plan, running, paused, timesUp, noAnswer, between, over, rest }
+    public var state: State
+    public var headline: String
+    public var title: String
+    public var task: String?
+    /// Seconds left on the current task or break.
+    public var remaining = 0
+    /// Seconds past the limit without an answer.
+    public var over = 0
+    /// The part left of the task or break, or the part of the grace time used when over.
+    public var fraction = 0.0
+    /// Whole minutes that "Still on it" would add to the total. Nil when it can't be used.
+    public var stillAdds: Int?
+}
+
+/// Reads the minutes at the end of a typed task: "Reply to Ming 10", "Call mum 5m", "回复小明10分钟".
+public func parseTask(_ text: String) -> (name: String, minutes: Int?) {
+    let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Without a space, the number must follow a non-Latin letter, so "v5m" stays a name.
+    let forms = [
+        /^(.*\S)\s+([0-9]{1,3})(?:\s*(?:m|mins?|minutes?|分钟|分鐘))?$/.ignoresCase(),
+        /^(.*[^\x00-\x7F0-9])([0-9]{1,3})\s*(?:m|mins?|minutes?|分钟|分鐘)$/.ignoresCase(),
+    ]
+    for form in forms {
+        if let m = s.wholeMatch(of: form), let n = Int(m.2), (1...180).contains(n) {
+            return (String(m.1.prefix(120)), n)
+        }
+    }
+    return (String(s.prefix(120)), nil)
+}
+
+extension Engine {
+    /// Seconds between one task and the next.
+    static let gap = 8.0
+    /// "Still on it" is offered this long after a task is parked.
+    static let stillFor = 3600.0
+    static let added = 300.0
+
+    // MARK: The list
+
+    private var run: TaskRun? { data.todo.run }
+    private var current: Int? { run?.sits.firstIndex { $0.out == nil } }
+    private func item(_ id: Int) -> Int? { data.todo.list.firstIndex { $0.id == id } }
+    private var currentItem: Int? { current.flatMap { item(run!.sits[$0].task) } }
+
+    /// A session is under way, so the switch between clock and tasks is hidden.
+    public var taskSessionLive: Bool { run.map { $0.state != .over && $0.state != .rest } ?? false }
+
+    /// The clock earns nothing during a session or its break, or minutes would count twice.
+    var clockSuspended: Bool { run.map { $0.state != .over } ?? false }
+
+    /// Tasks that are neither chosen for the next session nor open in this one.
+    public var later: [TaskItem] {
+        let taken = data.todo.pick + (run?.sits.filter { $0.out == nil }.map(\.task) ?? [])
+        return data.todo.list.filter { !taken.contains($0.id) }
+    }
+
+    public var sessionFull: Bool {
+        (taskSessionLive ? run!.sits.count : data.todo.pick.count) >= data.todo.set.most
+    }
+
+    public mutating func setMode(_ m: TaskData.Mode) {
+        guard !taskSessionLive else { return }
+        data.todo.mode = m
+    }
+
+    public mutating func setTaskSettings(_ s: TaskSettings) {
+        data.todo.set = s.clamped
+        data.todo.pick = Array(data.todo.pick.prefix(data.todo.set.most))
+    }
+
+    private static func same(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    /// Average minutes for a task done more than once before.
+    public func usualMinutes(_ name: String) -> Int? {
+        let key = Self.same(name)
+        let tasks = Dictionary(grouping: data.todo.log.filter { Self.same($0.name) == key }, by: \.task)
+            .values.filter { $0.contains { $0.out == .done } }
+        guard tasks.count > 1 else { return nil }
+        let total = tasks.joined().reduce(0) { $0 + $1.sec }
+        return min(180, max(1, Int((total / Double(tasks.count) / 60).rounded())))
+    }
+
+    private func newTask(_ name: String, _ minutes: Int?, up: Bool) -> TaskItem? {
+        let name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        guard !name.isEmpty else { return nil }
+        // Never reuse an id: the history is grouped by it.
+        let used = data.todo.list.map(\.id) + data.todo.log.map(\.task) + (run?.sits.map(\.task) ?? [])
+        let m = min(180, max(1, minutes ?? usualMinutes(name) ?? data.todo.set.minutes))
+        return TaskItem(id: (used.max() ?? 0) + 1, name: name, plan: m, limit: Double(m) * 60, up: up)
+    }
+
+    private func sitting(_ t: TaskItem) -> Sitting { Sitting(task: t.id, name: t.name, plan: t.plan, up: t.up) }
+
+    /// Adds to this session, or to Later when it is full.
+    @discardableResult
+    public mutating func addTask(_ name: String, minutes: Int? = nil) -> Int? {
+        guard let t = newTask(name, minutes, up: false) else { return nil }
+        data.todo.list.append(t)
+        setPicked(t.id, true)
+        return t.id
+    }
+
+    /// Moves a task between Later and this session. A task already started stays where it is.
+    @discardableResult
+    public mutating func setPicked(_ id: Int, _ on: Bool) -> Bool {
+        guard let i = item(id) else { return false }
+        if taskSessionLive {
+            let open = run!.sits.firstIndex { $0.task == id && $0.out == nil }
+            if on {
+                guard open == nil, !sessionFull, !run!.sits.contains(where: { $0.task == id }) else { return false }
+                refill(i)
+                data.todo.run!.sits.append(sitting(data.todo.list[i]))
+            } else {
+                guard let open, open != current, run!.sits[open].start == nil else { return false }
+                data.todo.run!.sits.remove(at: open)
+            }
+        } else if on {
+            guard !data.todo.pick.contains(id), !sessionFull else { return false }
+            refill(i)
+            data.todo.pick.append(id)
+        } else {
+            data.todo.pick.removeAll { $0 == id }
+        }
+        return true
+    }
+
+    /// A task that used up its time comes back with the usual amount for a new one.
+    private mutating func refill(_ i: Int) {
+        if data.todo.list[i].left < 1 {
+            data.todo.list[i].limit = data.todo.list[i].used + Double(data.todo.set.minutes) * 60
+        }
+    }
+
+    public mutating func renameTask(_ id: Int, _ name: String) {
+        let name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        guard !name.isEmpty, let i = item(id) else { return }
+        data.todo.list[i].name = name
+        if let s = run?.sits.firstIndex(where: { $0.task == id && $0.out == nil }) { data.todo.run!.sits[s].name = name }
+    }
+
+    /// Sets the minutes left. Once work has started, only adding time changes them.
+    public mutating func setMinutes(_ id: Int, _ minutes: Int) {
+        guard let i = item(id) else { return }
+        let s = run?.sits.firstIndex { $0.task == id && $0.out == nil }
+        if let s, run!.sits[s].start != nil { return }
+        let m = min(180, max(1, minutes))
+        data.todo.list[i].limit = data.todo.list[i].used + Double(m) * 60
+        if data.todo.list[i].used == 0 {
+            data.todo.list[i].plan = m
+            if let s { data.todo.run!.sits[s].plan = m }
+        }
+    }
+
+    public mutating func deleteTask(_ id: Int) {
+        if taskSessionLive, run!.sits.contains(where: { $0.task == id && $0.out == nil }), !setPicked(id, false) { return }
+        data.todo.pick.removeAll { $0 == id }
+        data.todo.list.removeAll { $0.id == id }
+    }
+
+    /// Moves a task up or down within its own group. The current task keeps its place.
+    public mutating func moveTask(_ id: Int, by step: Int) {
+        if let i = data.todo.pick.firstIndex(of: id) {
+            let to = i + step
+            if data.todo.pick.indices.contains(to) { data.todo.pick.insert(data.todo.pick.remove(at: i), at: to) }
+        } else if let i = run?.sits.firstIndex(where: { $0.task == id && $0.out == nil }) {
+            let to = i + step
+            if i > current!, to > current!, to < run!.sits.count {
+                data.todo.run!.sits.insert(data.todo.run!.sits.remove(at: i), at: to)
+            }
+        } else {
+            let ids = later.map(\.id)
+            guard let i = ids.firstIndex(of: id), ids.indices.contains(i + step), let from = item(id) else { return }
+            let t = data.todo.list.remove(at: from)
+            data.todo.list.insert(t, at: item(ids[i + step])! + (step > 0 ? 1 : 0))
+        }
+    }
+
+    /// Puts tasks at the top of Later, keeping their order.
+    private mutating func toTop(_ ids: [Int]) {
+        let moved = ids.compactMap { id in data.todo.list.first { $0.id == id } }
+        data.todo.list.removeAll { ids.contains($0.id) }
+        data.todo.list.insert(contentsOf: moved, at: 0)
+    }
+
+    // MARK: Session controls
+
+    @discardableResult
+    public mutating func startSession(_ now: Date) -> Bool {
+        _ = advanceTasks(now)
+        guard !taskSessionLive, !data.todo.pick.isEmpty, data.lend == nil, data.repay == nil else { return false }
+        settle(now)
+        let tasks = data.todo.pick.compactMap { id in data.todo.list.first { $0.id == id } }
+        data.todo.pick = []
+        data.todo.run = TaskRun(state: .running, at: now, sits: tasks.map(sitting))
+        begin(now)
+        return true
+    }
+
+    public mutating func pauseTask(_ now: Date) {
+        _ = advanceTasks(now)
+        guard run?.state == .running else { return }
+        enter(.paused, now)
+    }
+
+    /// Stay on the next task without starting it.
+    public mutating func waitBetween(_ now: Date) {
+        guard run?.state == .between else { return }
+        enter(.paused, now)
+    }
+
+    /// Resumes after a pause, or starts the next task early.
+    public mutating func resumeTask(_ now: Date) {
+        guard run?.state == .paused || run?.state == .between else { return }
+        begin(now)
+    }
+
+    public mutating func finishTask(_ now: Date) { close(.done, now) }
+
+    /// Parks the current task. With no answer given, this is "I wasn't".
+    public mutating func parkTask(_ now: Date) { close(.parked, now) }
+
+    /// Adds five minutes. When over time, they start from the time already used.
+    public mutating func addTime(_ now: Date) {
+        _ = advanceTasks(now)
+        guard let i = currentItem else { return }
+        switch run!.state {
+        case .running: data.todo.list[i].limit += Self.added
+        case .timesUp: carryOn(i, now)
+        default: break
+        }
+    }
+
+    /// The answer that the time since the limit was work.
+    public mutating func stillOnIt(_ now: Date) {
+        guard let i = currentItem, canSayStill(now) else { return }
+        carryOn(i, now)
+    }
+
+    private mutating func carryOn(_ i: Int, _ now: Date) {
+        countPending(now)
+        data.todo.list[i].limit = data.todo.list[i].used + Self.added
+        begin(now)
+    }
+
+    private func canSayStill(_ now: Date) -> Bool {
+        guard let r = run, r.state == .noAnswer, let parked = r.parked else { return false }
+        return now < parked + Self.stillFor
+    }
+
+    /// Moves what is unfinished to Later. An unanswered task needs its answer first.
+    public mutating func endSession(_ now: Date) {
+        _ = advanceTasks(now)
+        guard taskSessionLive, run!.state != .noAnswer else { return }
+        countPending(now)
+        let open = run!.sits.indices.filter { run!.sits[$0].out == nil }
+        for i in open { log(i, .unfinished, now) }
+        toTop(open.map { run!.sits[$0].task })
+        sessionOver(now)
+    }
+
+    /// When the clock's schedule is in a break, its end. A break after a session then lasts until it.
+    public func scheduledBreakEnd(_ now: Date) -> Date? {
+        guard data.on else { return nil }
+        let p = schedule.phase(at: now)
+        return p.kind == .rest ? p.end : nil
+    }
+
+    public mutating func startBreak(_ now: Date) {
+        guard run?.state == .over else { return }
+        settle(now)
+        enter(.rest, now)
+        data.todo.run!.until = scheduledBreakEnd(now) ?? now + 300
+    }
+
+    public mutating func planNext(_ now: Date) {
+        guard run?.state == .over || run?.state == .rest else { return }
+        settle(now)
+        data.todo.run = nil
+    }
+
+    // MARK: Something came up
+
+    /// Keeps a small task for later. With no session running it is simply added.
+    @discardableResult
+    public mutating func park(_ name: String, minutes: Int? = nil) -> Int? {
+        guard taskSessionLive else { return addTask(name, minutes: minutes) }
+        guard run!.state != .noAnswer, let t = newTask(name, minutes, up: true) else { return nil }
+        data.todo.list.insert(t, at: 0)
+        return t.id
+    }
+
+    /// The task that doing something now would push out of a full session.
+    public var displaced: Sitting? {
+        guard taskSessionLive, sessionFull else { return nil }
+        return run!.sits.last { $0.out == nil && $0.start == nil }
+    }
+
+    public var canDoNow: Bool {
+        taskSessionLive && run!.state != .noAnswer && (!sessionFull || displaced != nil)
+    }
+
+    /// Runs a small task at once. The current one keeps its time and comes next.
+    @discardableResult
+    public mutating func doNow(_ name: String, minutes: Int? = nil, _ now: Date) -> Bool {
+        _ = advanceTasks(now)
+        guard canDoNow, let t = newTask(name, minutes, up: true) else { return false }
+        countPending(now)
+        if let i = currentItem, data.todo.list[i].left < 1 {
+            data.todo.list[i].limit = data.todo.list[i].used + Self.added
+        }
+        let place = current!
+        if let out = displaced {
+            data.todo.run!.sits.removeAll { $0.task == out.task }
+            toTop([out.task])
+        }
+        data.todo.list.append(t)
+        data.todo.run!.sits.insert(sitting(t), at: place)
+        begin(now)
+        return true
+    }
+
+    // MARK: Sleep
+
+    /// Pauses at the moment the Mac goes to sleep, so time asleep never counts.
+    public mutating func sleep(_ now: Date) {
+        _ = advanceTasks(now)
+        guard let r = run else { return }
+        switch r.state {
+        case .running, .between: enter(.paused, now)
+        case .timesUp:
+            data.todo.run!.pending.append(Span(s: r.at, e: now))
+            enter(.paused, now)
+        case .noAnswer where !r.asleep:
+            data.todo.run!.pending.append(Span(s: r.at, e: max(r.at, now)))
+            data.todo.run!.asleep = true
+        default: break
+        }
+    }
+
+    public mutating func wake(_ now: Date) {
+        guard run?.state == .noAnswer, run!.asleep else { return }
+        data.todo.run!.asleep = false
+        data.todo.run!.at = now
+    }
+
+    // MARK: Moving on
+
+    private mutating func enter(_ s: TaskRun.State, _ now: Date) {
+        data.todo.run!.state = s
+        data.todo.run!.at = now
+    }
+
+    /// Runs the current task. One paused while over time is still over time.
+    private mutating func begin(_ now: Date) {
+        guard let i = current else { return }
+        if run!.sits[i].start == nil { data.todo.run!.sits[i].start = now }
+        data.todo.run!.parked = nil
+        data.todo.run!.asleep = false
+        enter(run!.pending.isEmpty ? .running : .timesUp, now)
+    }
+
+    /// Ends the current task's sitting and offers the next one.
+    private mutating func close(_ out: Sitting.Outcome, _ now: Date) {
+        _ = advanceTasks(now)
+        guard let i = current, let state = run?.state, state != .between else { return }
+        // Without an answer, the time since the limit was not confirmed as work.
+        if state == .noAnswer { data.todo.run!.pending = [] } else { countPending(now) }
+        let id = run!.sits[i].task
+        log(i, out, now)
+        if out == .done { data.todo.list.removeAll { $0.id == id } } else { toTop([id]) }
+        data.todo.run!.parked = nil
+        data.todo.run!.asleep = false
+        if current == nil { sessionOver(now) } else { enter(.between, now) }
+    }
+
+    private mutating func log(_ i: Int, _ out: Sitting.Outcome, _ now: Date) {
+        data.todo.run!.sits[i].out = out
+        data.todo.run!.sits[i].end = now
+        if run!.sits[i].start != nil { data.todo.log.append(run!.sits[i]) }
+    }
+
+    private mutating func sessionOver(_ now: Date) {
+        enter(.over, now)
+        data.last = now // The clock picks up from here.
+    }
+
+    /// Ends a session that came with imported data. Its tasks are still in the list.
+    mutating func dropSession() {
+        for i in run?.sits.indices ?? 0..<0 where run!.sits[i].out == nil {
+            log(i, .unfinished, run!.at)
+        }
+        data.todo.run = nil
+    }
+
+    /// Follows the session up to `now`. After a gap only the last change is worth an alert.
+    mutating func advanceTasks(_ now: Date) -> Alert? {
+        var alert: Alert?
+        while let r = run {
+            if now < r.at { data.todo.run!.at = now } // The system clock was set back.
+            let at = min(r.at, now)
+            switch r.state {
+            case .running:
+                guard let i = currentItem else { return alert }
+                let end = at + data.todo.list[i].left
+                count(from: at, to: min(now, end), over: false)
+                guard now >= end else {
+                    data.todo.run!.at = now
+                    return alert
+                }
+                enter(.timesUp, end)
+                alert = Alert(tune: .focus, message: "Time's up: \(data.todo.list[i].name)")
+            case .timesUp:
+                let due = max(at, at + Double(data.todo.set.over) * 60 - waited(r))
+                guard now >= due, let i = currentItem else { return alert }
+                data.todo.run!.pending.append(Span(s: at, e: due))
+                data.todo.run!.parked = due
+                enter(.noAnswer, due)
+                alert = Alert(tune: .rest, message: "No answer, so it is parked: \(data.todo.list[i].name)")
+            case .between:
+                let due = at + Self.gap
+                guard now >= due else { return alert }
+                // Nothing starts with nobody there, such as after a quit.
+                guard now - 5 <= due else {
+                    enter(.paused, now)
+                    return alert
+                }
+                begin(due)
+                if let i = currentItem { alert = Alert(tune: .focus, message: "Now: \(data.todo.list[i].name)") }
+            case .rest:
+                guard let until = r.until, now >= until else { return alert }
+                data.todo.run = nil
+                data.last = until // The clock picks up from here.
+                return Alert(tune: .focus, message: "Break's over.")
+            case .paused, .noAnswer, .over:
+                return alert
+            }
+        }
+        return alert
+    }
+
+    // MARK: Counting
+
+    private func waited(_ r: TaskRun) -> Double { r.pending.reduce(0) { $0 + $1.e.timeIntervalSince($1.s) } }
+
+    /// Time past the limit that isn't counted yet.
+    private func unanswered(_ now: Date) -> [Span] {
+        guard let r = run else { return [] }
+        let open = r.state == .timesUp || r.state == .noAnswer && !r.asleep
+        return r.pending + (open && now > r.at ? [Span(s: r.at, e: now)] : [])
+    }
+
+    private mutating func countPending(_ now: Date) {
+        for s in unanswered(now) { count(from: s.s, to: s.e, over: true) }
+        data.todo.run!.pending = []
+    }
+
+    /// Credits work on the current task to the hours and days it happened in.
+    private mutating func count(from: Date, to: Date, over: Bool) {
+        guard to > from, let s = current, let i = currentItem else { return }
+        let sec = to.timeIntervalSince(from)
+        data.todo.list[i].used += sec
+        data.todo.run!.sits[s].sec += sec
+        if over { data.todo.run!.sits[s].over += sec }
+        var t = from
+        while t < to {
+            let end = min(to, days.calendar.dateInterval(of: .hour, for: t)!.end)
+            let part = end.timeIntervalSince(t), key = days.key(t)
+            var rec = data.days[key] ?? DayRecord()
+            rec.f += part
+            rec.k = (rec.k ?? 0) + part
+            rec.h[days.calendar.component(.hour, from: t)] += part
+            rec.s = schedule.planned(on: t)
+            data.days[key] = rec
+            t = end
+        }
+    }
+
+    // MARK: Reading
+
+    public func taskStatus(_ now: Date) -> TaskStatus {
+        guard let r = run else {
+            let tasks = data.todo.pick.compactMap { id in data.todo.list.first { $0.id == id } }
+            let total = tasks.reduce(0) { $0 + $1.left }
+            guard !tasks.isEmpty else { return TaskStatus(state: .plan, headline: "Ready", title: "No tasks picked") }
+            return TaskStatus(state: .plan, headline: Format.duration(total),
+                              title: "\(tasks.count) \(tasks.count == 1 ? "task" : "tasks"), ends \(days.clock(now + total))")
+        }
+        let t = currentItem.map { data.todo.list[$0] }
+        let end = r.at + (t?.left ?? 0)
+        var s = TaskStatus(state: .paused, headline: "", title: "Paused", task: t?.name)
+        func left(_ seconds: Double, of whole: Double) {
+            s.remaining = max(0, Int(seconds.rounded(.up)))
+            s.fraction = min(1, Double(s.remaining) / max(1, whole))
+            s.headline = Format.countdown(s.remaining)
+        }
+        func late() {
+            let grace = Double(data.todo.set.over) * 60
+            let sec = r.state == .noAnswer ? grace : min(grace, unanswered(now).reduce(0) { $0 + $1.e.timeIntervalSince($1.s) })
+            s.over = Int(sec)
+            s.fraction = sec / grace
+            s.headline = "+" + Format.countdown(s.over)
+        }
+        switch r.state {
+        case .running:
+            s.state = .running
+            left(end.timeIntervalSince(now), of: t?.limit ?? 0)
+            s.title = "Focus until \(days.clock(end))"
+        case .paused:
+            if r.pending.isEmpty { left(t?.left ?? 0, of: t?.limit ?? 0) } else { late() }
+        case .timesUp:
+            s.state = .timesUp
+            late()
+            s.title = "Time's up, parks at +\(Format.countdown(data.todo.set.over * 60))"
+        case .noAnswer:
+            s.state = .noAnswer
+            late()
+            s.title = "Parked at \(days.clock(r.parked ?? r.at))"
+            if canSayStill(now) {
+                s.stillAdds = Int((unanswered(now).reduce(0) { $0 + $1.e.timeIntervalSince($1.s) } / 60).rounded())
+            }
+        case .between:
+            s.state = .between
+            left(t?.left ?? 0, of: t?.limit ?? 0)
+            let wait = max(0, Int((r.at + Self.gap).timeIntervalSince(now).rounded(.up)))
+            s.title = "\(r.sits[current!].start == nil ? "Next" : "Back") in \(wait)"
+        case .over:
+            s.state = .over
+            s.headline = Format.duration(r.sits.reduce(0) { $0 + $1.sec })
+            s.title = "Session over"
+        case .rest:
+            s.state = .rest
+            let until = r.until ?? r.at
+            left(until.timeIntervalSince(now), of: until.timeIntervalSince(r.at))
+            s.title = "Break until \(days.clock(until))"
+        }
+        return s
+    }
+}
