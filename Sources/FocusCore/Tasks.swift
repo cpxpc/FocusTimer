@@ -3,6 +3,16 @@ import Foundation
 // Task sessions: a few registered tasks worked through one at a time, each with its own time.
 // Like the clock, everything follows from saved moments, so any gap can be replayed.
 
+/// Limits on what a file may hold. Numbers beyond them would overflow or loop for ages, and since the
+/// file is read again at every launch, the app could never open.
+private enum Sane {
+    static let seconds = 0.0...1e7
+    static func id(_ n: Int) -> Bool { (1..<(1 << 53)).contains(n) }
+    /// 2000 to 2200.
+    static func date(_ d: Date?) -> Bool { d.map { (946_684_800...7_258_118_400).contains($0.timeIntervalSince1970) } ?? true }
+    static func plan(_ n: Int) -> Int { min(180, max(1, n)) }
+}
+
 public struct TaskItem: Codable, Equatable, Identifiable, Sendable {
     public var id: Int
     public var name: String
@@ -16,6 +26,13 @@ public struct TaskItem: Codable, Equatable, Identifiable, Sendable {
     public var up = false
 
     public var left: Double { max(0, limit - used) }
+
+    fileprivate var checked: TaskItem? {
+        guard Sane.id(id), Sane.seconds.contains(limit), Sane.seconds.contains(used) else { return nil }
+        var t = self
+        t.plan = Sane.plan(plan)
+        return t
+    }
 }
 
 /// One task's part in one session. Ended ones that were started make up the history.
@@ -33,6 +50,14 @@ public struct Sitting: Codable, Equatable, Sendable {
     public var over = 0.0
     /// Nil while the task is still open.
     public var out: Outcome?
+
+    fileprivate var checked: Sitting? {
+        guard Sane.id(task), Sane.seconds.contains(sec), Sane.seconds.contains(over),
+              Sane.date(start), Sane.date(end) else { return nil }
+        var s = self
+        s.plan = Sane.plan(plan)
+        return s
+    }
 }
 
 public struct TaskRun: Codable, Equatable, Sendable {
@@ -49,6 +74,16 @@ public struct TaskRun: Codable, Equatable, Sendable {
     /// The Mac went to sleep without an answer, so time since `at` isn't work.
     public var asleep = false
     public var until: Date?
+
+    fileprivate var checked: TaskRun? {
+        var r = self
+        r.sits = sits.compactMap(\.checked)
+        guard r.sits.count == sits.count, [at, start, parked, until].allSatisfy(Sane.date),
+              pending.allSatisfy({ Sane.date($0.s) && Sane.date($0.e) && $0.e.timeIntervalSince($0.s) < 86400 }),
+              // A break lasts minutes, or as long as a scheduled one, which is at most a day.
+              until.map({ $0.timeIntervalSince(at) <= 86400 }) ?? true else { return nil }
+        return r
+    }
 }
 
 /// A small task that came up during a session.
@@ -98,12 +133,13 @@ public struct TaskData: Codable, Equatable, Sendable {
         mode = try c.decodeIfPresent(Mode.self, forKey: .mode) ?? .clock
         var seen = Set<Int>()
         list = try c.decodeIfPresent([TaskItem].self, forKey: .list) ?? []
-        list = list.filter { seen.insert($0.id).inserted }
+        list = list.compactMap(\.checked).filter { seen.insert($0.id).inserted }
         var picked = Set<Int>()
         pick = try c.decodeIfPresent([Int].self, forKey: .pick) ?? []
         pick = pick.filter { seen.contains($0) && picked.insert($0).inserted }
-        run = try c.decodeIfPresent(TaskRun.self, forKey: .run)
+        run = try c.decodeIfPresent(TaskRun.self, forKey: .run)?.checked
         log = try c.decodeIfPresent([Sitting].self, forKey: .log) ?? []
+        log = log.compactMap(\.checked)
         ups = try c.decodeIfPresent([CameUp].self, forKey: .ups) ?? []
         set = (try c.decodeIfPresent(TaskSettings.self, forKey: .set) ?? TaskSettings()).clamped
         if let r = run {
@@ -239,11 +275,12 @@ extension Engine {
     /// Average minutes for a task done more than once before.
     public func usualMinutes(_ name: String) -> Int? {
         let key = Self.same(name)
+        guard !key.isEmpty else { return nil }
         let tasks = Dictionary(grouping: data.todo.log.filter { Self.same($0.name) == key }, by: \.task)
             .values.filter { $0.contains { $0.out == .done } }
         guard tasks.count > 1 else { return nil }
         let total = tasks.joined().reduce(0) { $0 + $1.sec }
-        return min(180, max(1, Int((total / Double(tasks.count) / 60).rounded())))
+        return Int(min(180, max(1, (total / Double(tasks.count) / 60).rounded())))
     }
 
     private func newTask(_ name: String, _ minutes: Int?, up: Bool) -> TaskItem? {

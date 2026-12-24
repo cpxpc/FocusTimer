@@ -487,6 +487,40 @@ final class TaskTests: XCTestCase {
         XCTAssertEqual(d.days[today]!.f, 600, accuracy: 0.01)
     }
 
+    func testAbsurdNumbersInAFileAreDropped() throws {
+        let sit = #""name":"x","plan":10,"up":false,"over":0,"out":"done""#
+        let file = #"{"v":2,"profs":[{"id":1,"name":"W","focus":28,"brk":2,"sess":[]}],"todo":{"list":["#
+            + #"{"id":1,"name":"big","plan":10,"limit":1e300,"used":0,"up":false},"#
+            + #"{"id":9223372036854775807,"name":"id","plan":10,"limit":600,"used":0,"up":false},"#
+            + #"{"id":2,"name":"minus","plan":10,"limit":600,"used":-1e300,"up":false},"#
+            + #"{"id":3,"name":"good","plan":9223372036854775807,"limit":600,"used":0,"up":false}],"pick":[1,2,3],"#
+            + #""log":[{"task":4,"sec":1e300,\#(sit)},{"task":5,"sec":1e300,\#(sit)},{"task":9223372036854775807,"sec":60,\#(sit)}]}}"#
+        let d = try AppData.decode(Data(file.utf8))
+        XCTAssertFalse(d.tasksUnreadable)
+        XCTAssertEqual(d.todo.list.map(\.name), ["good"])
+        XCTAssertEqual(d.todo.list[0].plan, 180)
+        XCTAssertEqual(d.todo.pick, [3])
+        XCTAssertTrue(d.todo.log.isEmpty)
+        var e = Engine(data: d, days: days)
+        XCTAssertNil(e.usualMinutes("x"))
+        XCTAssertEqual(e.addTask("new"), 4)
+        XCTAssertTrue(e.startSession(at(20, 0)))
+
+        // The same for a saved session.
+        for change: (inout TaskRun) -> Void in [
+            { $0.at = Date(timeIntervalSince1970: -1e14) }, { $0.until = .init(timeIntervalSince1970: 1e14) },
+            { $0.pending = [Span(s: Date(timeIntervalSince1970: 1e9), e: Date(timeIntervalSince1970: 7e9))] },
+            { $0.sits[0].sec = 1e300 },
+        ] {
+            var bad = e.data
+            change(&bad.todo.run!)
+            let read = try AppData.decode(bad.encoded())
+            XCTAssertNil(read.todo.run)
+            XCTAssertEqual(read.todo.list.count, 2, "the tasks stay")
+        }
+        XCTAssertNotNil(try AppData.decode(e.data.encoded()).todo.run)
+    }
+
     func testImportEndsTheSession() throws {
         var e = engine(started: at(20, 0))
         _ = e.tick(at(20, 3))
