@@ -569,6 +569,100 @@ final class TaskTests: XCTestCase {
         XCTAssertEqual(e.question, parked)
     }
 
+    func testSwapping() {
+        var e = engine(4)
+        let id = e.data.todo.list.map(\.id)
+        XCTAssertTrue(e.swapTask(id[3], with: id[1]))
+        XCTAssertEqual(e.data.todo.pick, [id[0], id[3], id[2]])
+        XCTAssertEqual(e.later.map(\.name), ["B"])
+        e.startSession(at(20, 0))
+        XCTAssertFalse(e.swapTask(id[1], with: id[0]), "A has started")
+        XCTAssertEqual(e.swappable.map(\.name), ["D", "C"])
+        XCTAssertTrue(e.swapTask(id[1], with: id[2]))
+        XCTAssertEqual(names(e), ["A", "D", "B"])
+        e.parkTask(at(20, 1))
+        XCTAssertFalse(e.swapTask(id[0], with: id[1]), "parked tasks had their turn")
+    }
+
+    func testDragging() {
+        var e = engine(4)
+        e.addTask("E")
+        let id = e.data.todo.list.map(\.id)
+        func order(_ x: Engine) -> String { (x.data.todo.pick + x.later.map(\.id)).map { i in x.data.todo.list.first { $0.id == i }!.name }.joined() }
+        e.placeTask(id[0], inSession: true, at: 3)
+        XCTAssertEqual(order(e), "BCADE")
+        e.placeTask(id[0], inSession: true, at: 0)
+        XCTAssertEqual(order(e), "ABCDE")
+        e.placeTask(id[4], inSession: false, at: 0)
+        XCTAssertEqual(order(e), "ABCED")
+        XCTAssertNil(e.landing(id[3], inSession: true, at: 0), "full")
+        e.placeTask(id[1], inSession: false, at: 1)
+        XCTAssertEqual(e.later.map(\.name), ["E", "B", "D"])
+        e.placeTask(id[3], inSession: true, at: 1)
+        XCTAssertEqual(order(e), "ADCEB")
+
+        e.startSession(at(20, 0))
+        XCTAssertNil(e.landing(id[0], inSession: false, at: 0), "the current task stays")
+        e.placeTask(id[2], inSession: true, at: 0)
+        XCTAssertEqual(names(e), ["A", "C", "D"], "no further up than the current task")
+        e.placeTask(id[3], inSession: false, at: 9)
+        XCTAssertEqual(names(e), ["A", "C"])
+        XCTAssertEqual(e.later.map(\.name), ["E", "B", "D"])
+        e.placeTask(id[1], inSession: true, at: 1)
+        XCTAssertEqual(names(e), ["A", "B", "C"])
+    }
+
+    func testRandomMovesKeepEveryTaskOnce() {
+        var rng = Seeded(state: 3)
+        for _ in 0..<300 {
+            var e = engine(4)
+            e.addTask("E"); e.addTask("F")
+            if Bool.random(using: &rng) { e.startSession(at(20, 0)) }
+            for _ in 0..<20 {
+                let a = Int.random(in: 1...6, using: &rng), b = Int.random(in: 1...6, using: &rng)
+                switch Int.random(in: 0...3, using: &rng) {
+                case 0: e.swapTask(a, with: b)
+                case 1: e.setPicked(a, Bool.random(using: &rng))
+                default: e.placeTask(a, inSession: Bool.random(using: &rng), at: Int.random(in: -2...8, using: &rng))
+                }
+                let session = e.taskSessionLive ? e.data.todo.run!.sits.map(\.task) : e.data.todo.pick
+                XCTAssertEqual((session + e.later.map(\.id)).sorted(), [1, 2, 3, 4, 5, 6])
+                XCTAssertLessThanOrEqual(session.count, 3)
+                if e.taskSessionLive { XCTAssertEqual(session.first, 1) }
+            }
+        }
+    }
+
+    func testInsightsCountAParkedTaskOnce() {
+        var e = engine(0)
+        e.addTask("Mail", minutes: 10)
+        e.startSession(at(20, 0))
+        e.park("Tea", at(20, 1))
+        e.doNow("Call", minutes: 5, at(20, 2))
+        e.finishTask(at(20, 6))
+        e.resumeTask(at(20, 6))
+        e.parkTask(at(20, 10))
+        XCTAssertEqual(e.taskStats(7, now: at(21, 0)).map(\.name), ["Call"], "not finished yet")
+        e.planNext(at(20, 11))
+        e.setPicked(1, true)
+        e.startSession(at(20, 20))
+        _ = e.tick(at(20, 24))
+        e.finishTask(at(20, 27))
+        e.planNext(at(20, 28))
+        e.addTask(" MAIL ", minutes: 20)
+        e.startSession(at(20, 30))
+        e.finishTask(at(20, 37))
+        let s = e.taskStats(7, now: at(21, 0))
+        XCTAssertEqual(s.map(\.name), ["MAIL", "Call"])
+        XCTAssertEqual(s[0].times, 2)
+        XCTAssertEqual(s[0].actual, (13 + 7) / 2 * 60, accuracy: 0.01)
+        XCTAssertEqual(s[0].planned, 15 * 60, accuracy: 0.01)
+        XCTAssertEqual(e.cameUp(7, now: at(21, 0)).parked, 1)
+        XCTAssertEqual(e.cameUp(7, now: at(21, 0)).now, 1)
+        XCTAssertTrue(e.taskStats(7, now: at(21, 0, day: 27)).isEmpty, "out of range")
+        XCTAssertEqual(e.cameUp(7, now: at(21, 0, day: 27)).parked, 0)
+    }
+
     func testImportEndsTheSession() throws {
         var e = engine(started: at(20, 0))
         _ = e.tick(at(20, 3))

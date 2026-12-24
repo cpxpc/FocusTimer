@@ -9,7 +9,7 @@ A quiet focus timer for macOS that lives in your menu bar.
 - **From any app.** ⌥Space opens one line to park a small task, or do it now. ⌃⌥Return marks the current task done. Both can be changed in Settings.
 - **Menu bar status.** A ring that empties as the round goes by, with the minutes left beside it.
 - **Borrow time.** Take a longer break now and pay it back later at 1.5×.
-- **Insights.** Focused time against the plan, and the hours you focus best.
+- **Insights.** Focused time against the plan, the hours you focus best, and how long tasks really take.
 - **Your data stays on your Mac.** It is a JSON file, with import and export.
 
 ## Install

@@ -414,6 +414,8 @@ struct TaskField: NSViewRepresentable {
 /// One list with a line in it: this session above, later below.
 private struct TaskLists: View {
     @Environment(AppModel.self) private var model
+    /// The row being dragged, how far, and where the pointer is.
+    @State private var drag: (id: Int, moved: CGFloat, y: CGFloat)?
 
     var body: some View {
         let _ = model.statsVersion
@@ -432,7 +434,7 @@ private struct TaskLists: View {
                 let current = sits.firstIndex { $0.out == nil }
                 ForEach(Array(sits.enumerated()), id: \.element.task) { i, s in
                     if s.out == nil, let t = e.data.todo.list.first(where: { $0.id == s.task }) {
-                        TaskRow(task: t, dot: i == current ? .current : .picked, started: s.start != nil)
+                        row(t, i == current ? .current : .picked, started: s.start != nil)
                     } else {
                         EndedRow(sitting: s)
                     }
@@ -441,20 +443,49 @@ private struct TaskLists: View {
                 Text("Pick up to \(e.data.todo.set.most) tasks").font(.system(size: 13)).foregroundStyle(Color.quiet)
                     .frame(height: 30)
             } else {
-                ForEach(picked) { TaskRow(task: $0, dot: .picked, started: false) }
+                ForEach(picked) { row($0, .picked) }
             }
             if !e.later.isEmpty {
                 Rectangle().fill(Color.hairline).frame(height: 1)
                 Text("Later").heading()
-                ForEach(e.later) { TaskRow(task: $0, dot: .later, started: false) }
+                ForEach(e.later) { row($0, .later) }
+            }
+        }
+        .coordinateSpace(.named("tasks"))
+        .overlay(alignment: .top) {
+            if let d = drag, let to = target(d.id, d.y, taken) {
+                Capsule().fill(Color.focus).frame(height: 2).offset(y: to.line - 1).allowsHitTesting(false)
             }
         }
     }
+
+    private func row(_ t: TaskItem, _ dot: TaskRow.Dot, started: Bool = false) -> some View {
+        let e = model.engine, dragged = drag?.id == t.id
+        let taken = e.taskSessionLive ? e.data.todo.run!.sits.count : e.data.todo.pick.count
+        return TaskRow(task: t, dot: dot, started: started) { v in
+            drag = (t.id, v.translation.height, v.location.y)
+        } dropped: { v in
+            if let to = target(t.id, v.location.y, taken) { model.placeTask(t.id, inSession: to.session, at: to.index) }
+            drag = nil
+        }
+        .offset(y: dragged ? drag!.moved : 0).opacity(dragged ? 0.7 : 1).zIndex(dragged ? 1 : 0)
+    }
+
+    /// The gap nearest the pointer, from the fixed heights of headings and rows.
+    private func target(_ id: Int, _ y: CGFloat, _ taken: Int) -> (session: Bool, index: Int, line: CGFloat)? {
+        let bottom = Self.heading + CGFloat(max(1, taken)) * Self.row, session = y < bottom
+        let top = session ? Self.heading : bottom + 1 + Self.heading
+        guard let i = model.engine.landing(id, inSession: session, at: Int(((y - top) / Self.row).rounded())) else { return nil }
+        // With nothing in Later yet, its heading isn't there either.
+        return (session, i, !session && model.engine.later.isEmpty ? bottom : top + CGFloat(i) * Self.row)
+    }
+
+    static let heading: CGFloat = 25, row: CGFloat = 30
 }
 
 private extension View {
     func heading() -> some View {
-        font(.system(size: 12, weight: .medium)).foregroundStyle(Color.quiet).frame(height: 25)
+        font(.system(size: 12, weight: .medium)).foregroundStyle(Color.quiet).frame(height: TaskLists.heading)
     }
 }
 
@@ -469,6 +500,7 @@ private struct EndedRow: View {
             Text(sitting.name).strikethrough(sitting.out == .done).lineLimit(1)
             Spacer()
             Text("\(Int((sitting.sec / 60).rounded())) min").font(.system(size: 12)).monospacedDigit()
+                .padding(.trailing, 24) // In line with the rows that can be dragged.
         }
         .font(.system(size: 13)).foregroundStyle(Color.quiet).frame(height: 30)
         .accessibilityElement(children: .combine)
@@ -484,6 +516,9 @@ private struct TaskRow: View {
     let task: TaskItem
     let dot: Dot
     let started: Bool
+    let dragged: (DragGesture.Value) -> Void
+    let dropped: (DragGesture.Value) -> Void
+    @State private var over = false
     @State private var name = ""
     @State private var minutes = ""
     @FocusState private var focus: Part?
@@ -492,15 +527,25 @@ private struct TaskRow: View {
         let _ = model.statsVersion
         let left = Int((task.left / 60).rounded(.up)), full = model.engine.sessionFull
         HStack(spacing: 10) {
-            Button { model.setPicked(task.id, dot == .later) } label: {
-                Circle().fill(dot == .later ? .clear : Color.focus)
-                    .overlay(Circle().stroke(dot == .later ? Color.quiet.opacity(0.5) : .clear))
-                    .frame(width: 9, height: 9).frame(width: 12, height: 24).contentShape(.rect)
+            if dot == .later, full {
+                Menu {
+                    Section("Swap with") {
+                        ForEach(model.engine.swappable) { t in
+                            Button(t.name) { model.swapTask(task.id, with: t.id) }
+                        }
+                    }
+                } label: { circle }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .allowsHitTesting(!model.engine.swappable.isEmpty)
+                .help("This session is full. Swap with one of its tasks.")
+                .accessibilityLabel("Swap \(task.name) into this session")
+            } else {
+                Button { model.setPicked(task.id, dot == .later) } label: { circle }
+                    // Not `disabled`, which would fade the current task's dot.
+                    .buttonStyle(.plain).allowsHitTesting(!started)
+                    .help(started ? "" : dot == .later ? "Move to this session" : "Move to Later")
+                    .accessibilityLabel(dot == .later ? "Move \(task.name) to this session" : "Move \(task.name) to Later")
             }
-            // Not `disabled`, which would fade the current task's dot.
-            .buttonStyle(.plain).allowsHitTesting(!started && !(dot == .later && full))
-            .help(started ? "" : dot != .later ? "Move to Later" : full ? "This session is full" : "Move to this session")
-            .accessibilityLabel(dot == .later ? "Move \(task.name) to this session" : "Move \(task.name) to Later")
             TextField("Name", text: $name).focused($focus, equals: .name)
                 .foregroundStyle(dot == .later ? Color.quiet : .ink).fontWeight(dot == .current ? .medium : .regular)
             if started {
@@ -511,7 +556,14 @@ private struct TaskRow: View {
                     .font(.system(size: 12)).monospacedDigit().foregroundStyle(Color.quiet)
                 Text("min").font(.system(size: 12)).foregroundStyle(Color.quiet).padding(.leading, -6)
             }
+            // The rest of the row is text to click into, so dragging needs a place of its own.
+            Image(systemName: "line.3.horizontal").font(.system(size: 10)).foregroundStyle(Color.quiet)
+                .frame(width: 14, height: 30).contentShape(.rect)
+                .opacity(movable ? (over ? 1 : 0.35) : 0).allowsHitTesting(movable)
+                .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("tasks")).onChanged(dragged).onEnded(dropped))
+                .help("Drag to move").accessibilityHidden(true)
         }
+        .onHover { over = $0 }
         .textFieldStyle(.plain).labelsHidden().font(.system(size: 13)).frame(height: 30)
         .onAppear { reset(left) }
         .onChange(of: task) { if focus == nil { reset(left) } }
@@ -530,6 +582,14 @@ private struct TaskRow: View {
             Divider()
             Button("Delete", role: .destructive) { model.deleteTask(task.id) }.disabled(started)
         }
+    }
+
+    private var movable: Bool { !started && dot != .current }
+
+    private var circle: some View {
+        Circle().fill(dot == .later ? .clear : Color.focus)
+            .overlay(Circle().stroke(dot == .later ? Color.quiet.opacity(0.5) : .clear))
+            .frame(width: 9, height: 9).frame(width: 12, height: 24).contentShape(.rect)
     }
 
     private func reset(_ left: Int) {

@@ -203,6 +203,15 @@ public struct TaskStatus: Equatable, Sendable {
     public var stillAdds: Int?
 }
 
+/// How long tasks of one name take, averaged over the ones finished.
+public struct TaskStat: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var times: Int
+    /// Seconds for each, on average.
+    public var planned, actual: Double
+}
+
 /// The tasks as kept in a file of their own. Version 1.0 drops tasks from the main file when it saves.
 public struct TaskCopy: Codable, Equatable, Sendable {
     public var todo: TaskData
@@ -409,6 +418,67 @@ extension Engine {
             guard let i = ids.firstIndex(of: id), ids.indices.contains(i + step), let from = item(id) else { return }
             let t = data.todo.list.remove(at: from)
             data.todo.list.insert(t, at: item(ids[i + step])! + (step > 0 ? 1 : 0))
+        }
+    }
+
+    /// Session tasks a Later one can take the place of. Started ones stay.
+    public var swappable: [TaskItem] {
+        let ids = taskSessionLive ? run!.sits.filter { $0.out == nil && $0.start == nil }.map(\.task) : data.todo.pick
+        return ids.compactMap { id in data.todo.list.first { $0.id == id } }
+    }
+
+    /// Puts a Later task in the place of one in this session, which moves to the top of Later.
+    @discardableResult
+    public mutating func swapTask(_ id: Int, with other: Int) -> Bool {
+        guard later.contains(where: { $0.id == id }), swappable.contains(where: { $0.id == other }), let i = item(id) else { return false }
+        if taskSessionLive {
+            // A task parked earlier in this session has had its turn.
+            guard !run!.sits.contains(where: { $0.task == id }) else { return false }
+            refill(i)
+            data.todo.run!.sits[run!.sits.firstIndex { $0.task == other && $0.out == nil }!] = sitting(data.todo.list[i])
+        } else {
+            refill(i)
+            data.todo.pick[data.todo.pick.firstIndex(of: other)!] = id
+        }
+        toTop([other])
+        return true
+    }
+
+    /// Where a dragged task would land. Nil when it can't go there. `index` counts the rows above it.
+    public func landing(_ id: Int, inSession: Bool, at index: Int) -> Int? {
+        guard inSession else {
+            let free = later.contains { $0.id == id } || swappable.contains { $0.id == id }
+            return free ? min(max(0, index), later.count) : nil
+        }
+        if taskSessionLive {
+            let sits = run!.sits
+            if let s = sits.first(where: { $0.task == id }) {
+                guard s.out == nil, s.start == nil, sits[current!].task != id else { return nil }
+            } else if sessionFull { return nil }
+            return min(max(current! + 1, index), sits.count)
+        }
+        guard data.todo.pick.contains(id) || !sessionFull else { return nil }
+        return min(max(0, index), data.todo.pick.count)
+    }
+
+    /// Drops a dragged task, within its group or across the line.
+    public mutating func placeTask(_ id: Int, inSession: Bool, at index: Int) {
+        guard item(id) != nil, let to = landing(id, inSession: inSession, at: index) else { return }
+        if inSession {
+            setPicked(id, true)
+            if taskSessionLive {
+                guard let from = run!.sits.firstIndex(where: { $0.task == id }) else { return }
+                let s = data.todo.run!.sits.remove(at: from)
+                data.todo.run!.sits.insert(s, at: min(from < to ? to - 1 : to, run!.sits.count))
+            } else if let from = data.todo.pick.firstIndex(of: id) {
+                data.todo.pick.remove(at: from)
+                data.todo.pick.insert(id, at: min(from < to ? to - 1 : to, data.todo.pick.count))
+            }
+        } else {
+            let ids = later.map(\.id), next = to < ids.count ? ids[to] : nil
+            guard next != id, ids.contains(id) || setPicked(id, false), let from = item(id) else { return }
+            let t = data.todo.list.remove(at: from)
+            data.todo.list.insert(t, at: next.flatMap { item($0) } ?? data.todo.list.count)
         }
     }
 
@@ -723,6 +793,30 @@ extension Engine {
     }
 
     // MARK: Reading
+
+    /// Tasks finished in the last `n` days, by name, the most time first. A task parked and finished later counts
+    /// once, with all its time.
+    public func taskStats(_ n: Int, now: Date) -> [TaskStat] {
+        let from = days.add(1 - n, to: days.start(now))
+        let done = Dictionary(grouping: data.todo.log, by: \.task).values.filter { sits in
+            sits.contains { $0.out == .done && ($0.end ?? .distantPast) >= from }
+        }
+        return Dictionary(grouping: done) { Self.same($0.last!.name) }.map { key, tasks in
+            let latest = tasks.map { $0.last! }.max { ($0.end ?? .distantPast) < ($1.end ?? .distantPast) }!
+            let count = Double(tasks.count)
+            return TaskStat(id: key, name: latest.name, times: tasks.count,
+                            planned: tasks.reduce(0) { $0 + Double($1.last!.plan) * 60 } / count,
+                            actual: tasks.joined().reduce(0) { $0 + $1.sec } / count)
+        }
+        .sorted { ($0.actual * Double($0.times), $1.id) > ($1.actual * Double($1.times), $0.id) }
+    }
+
+    /// Small tasks that came up in the last `n` days.
+    public func cameUp(_ n: Int, now: Date) -> (parked: Int, now: Int) {
+        let recent = data.todo.ups.filter { $0.at >= days.add(1 - n, to: days.start(now)) }
+        let atOnce = recent.filter(\.now).count
+        return (recent.count - atOnce, atOnce)
+    }
 
     /// Names the question being asked, so a notification button pressed late can be told apart.
     /// Nil when nothing is asked.

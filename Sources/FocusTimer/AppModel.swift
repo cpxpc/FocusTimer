@@ -257,6 +257,8 @@ final class AppModel {
     func renameTask(_ id: Int, _ name: String) { act { e, _ in e.renameTask(id, name) } }
     func setMinutes(_ id: Int, _ m: Int) { act { e, _ in e.setMinutes(id, m) } }
     func deleteTask(_ id: Int) { act { e, _ in e.deleteTask(id) } }
+    func swapTask(_ id: Int, with other: Int) { act { e, _ in e.swapTask(id, with: other) } }
+    func placeTask(_ id: Int, inSession: Bool, at i: Int) { act { e, _ in e.placeTask(id, inSession: inSession, at: i) } }
     func moveTask(_ id: Int, by step: Int) { act { e, _ in e.moveTask(id, by: step) } }
 
     var taskSettings: TaskSettings {

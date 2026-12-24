@@ -17,6 +17,8 @@ extension Color {
     static let focus = Color(light: 0xF2590D, dark: 0xFF6B21)
     static let rest = Color(light: 0x2A9D8F, dark: 0x4DB6A9)
     static let hairline = ink.opacity(0.1)
+    /// Time on tasks in Insights, next to the clock's full accent.
+    static let tasks = focus.opacity(0.56)
 }
 
 /// The main action is solid ink; everything else is plain text until the pointer is over it.
