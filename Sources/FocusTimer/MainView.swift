@@ -68,6 +68,10 @@ struct SettingsView: View {
         Form {
             Section {
                 Toggle("Sound", isOn: Binding(get: { model.sound }, set: { _ in model.toggleSound() }))
+                Toggle(isOn: Binding(get: { model.fullBreaks }, set: { model.fullBreaks = $0 })) {
+                    Text("Full-screen breaks")
+                    Text("Cover every screen until the break is over.")
+                }
             }
             Section("Tasks") {
                 stepper("Time for a new task", \.minutes, 1...180, "min", step: 5)
@@ -95,7 +99,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 480)
+        .frame(width: 440, height: 530)
         .confirmationDialog("Replace your data?",
                             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
                             presenting: pending) { d in

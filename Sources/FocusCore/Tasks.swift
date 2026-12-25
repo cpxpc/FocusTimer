@@ -576,7 +576,8 @@ extension Engine {
         guard run?.state == .over else { return }
         settle(now)
         enter(.rest, now)
-        data.todo.run!.until = scheduledBreakEnd(now) ?? now + 300
+        // One that would end inside a scheduled break lasts until that is over, too.
+        data.todo.run!.until = scheduledBreakEnd(now) ?? scheduledBreakEnd(now + 300) ?? now + 300
     }
 
     public mutating func planNext(_ now: Date) {

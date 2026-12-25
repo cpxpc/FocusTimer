@@ -45,6 +45,8 @@ public struct Engine {
     public private(set) var schedule: Schedule
     public private(set) var days: Days
     private var lastKey: String?
+    /// The end of a break that was left early.
+    var leftBreak: Date?
 
     public init(data: AppData, days: Days = Days()) {
         self.data = data
@@ -115,8 +117,11 @@ public struct Engine {
         let kept = d.todo == TaskData() ? data.todo : nil
         if kept != nil { dropSession() }
         let tasks = kept == nil ? d.todo : data.todo
+        let full = d.full ?? data.full
         data = d
         data.todo = tasks
+        data.full = full
+        leftBreak = nil
         dropSession()
         data.on = false
         data.lend = nil

@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var keys: Any?
     private var hotKeys: HotKeys!
     private lazy var quick = QuickPanel(model: model)
+    private lazy var breaks = BreakScreen(model: model)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -44,8 +45,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             case .done: self?.model.doneKey()
             }
         }
+        breaks.onCover = { [weak self] in
+            self?.popover.performClose(nil)
+            self?.quick.dismiss()
+        }
         model.onStatus = { [weak self] in
             self?.updateStatusItem($0)
+            self?.breaks.update()
             self?.updateHotKeys()
         }
         model.openSettings = { [weak self] in self?.showSettings() }
@@ -63,7 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private func updateHotKeys() {
         let set = model.engine.data.todo.set
         var wanted: [HotKeys.Action: Shortcut] = [:]
-        if !model.recordingShortcut {
+        if !model.recordingShortcut, !breaks.isUp { // Nothing opens over a break.
             wanted[.cameUp] = set.cameUp
             // Only while a session runs, so other apps keep it the rest of the time.
             if model.engine.taskSessionLive { wanted[.done] = set.done }

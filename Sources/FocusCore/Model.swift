@@ -160,12 +160,14 @@ public struct AppData: Codable, Equatable, Sendable {
     public var range = 7
     public var since: String
     public var todo = TaskData()
+    /// Breaks cover the screen. Nil, as in files from before this setting, means yes.
+    public var full: Bool?
     /// Set when the file held task data that could not be read. The rest of the file is still used.
     public private(set) var tasksUnreadable = false
 
     // The page keeps keys it doesn't know, so `todo` survives a trip through it.
     private enum CodingKeys: String, CodingKey {
-        case v, profs, pid, on, last, lend, repay, debt, days, task, snd, range, since, todo
+        case v, profs, pid, on, last, lend, repay, debt, days, task, snd, range, since, todo, full
     }
 
     public init(since: String) { self.since = since }
@@ -191,6 +193,7 @@ public struct AppData: Codable, Equatable, Sendable {
         range = try c.decodeIfPresent(Int.self, forKey: .range) ?? 7
         if ![7, 14, 30].contains(range) { range = 7 }
         since = try c.decodeIfPresent(String.self, forKey: .since) ?? days.keys.min() ?? Days().key(Date())
+        full = try? c.decodeIfPresent(Bool.self, forKey: .full)
         do {
             todo = try c.decodeIfPresent(TaskData.self, forKey: .todo) ?? TaskData()
         } catch {

@@ -249,6 +249,14 @@ final class AppModel {
         play(.rest)
     }
 
+    /// The emergency way out of a full-screen break.
+    func leaveBreak() { act { $0.leaveBreak($1) } }
+
+    var fullBreaks: Bool {
+        get { _ = statsVersion; return engine.fullBreaks }
+        set { act { e, _ in e.setFullBreaks(newValue) } }
+    }
+
     func planNext() { act { $0.planNext($1) } }
 
     func addTask(_ name: String, minutes: Int?) { act { e, _ in e.addTask(name, minutes: minutes) } }
@@ -288,7 +296,9 @@ final class AppModel {
     private func notify(_ a: Alert) {
         play(a.tune)
         refresh()
-        if engine.clockSuspended || mode == .tasks {
+        if a.tune == .rest, engine.breakDue(Date()) != nil {
+            // The screen already says so.
+        } else if engine.clockSuspended || mode == .tasks {
             if !inFront() { ask(a.message) }
         } else {
             Notifier.post(a.message)

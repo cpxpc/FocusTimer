@@ -55,6 +55,10 @@ final class QuickPanel: NSPanel, NSWindowDelegate {
         }
     }
 
+    func dismiss() {
+        if isVisible { finish(nil) }
+    }
+
     private func place() {
         let mouse = NSEvent.mouseLocation
         guard let area = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? .main)?.visibleFrame else { return }
