@@ -28,6 +28,8 @@ final class BreakScreen {
     var onCover: () -> Void = {}
     /// The displays. Tests use a small area instead.
     var areas: () -> [NSRect] = { NSScreen.screens.map(\.frame) }
+    /// The layers of loginwindow's windows on screen. Tests make them up.
+    var loginLayers: () -> [Int] = { BreakScreen.readLoginLayers() }
 
     var isUp: Bool { content.status != nil }
 
@@ -76,7 +78,7 @@ final class BreakScreen {
         // The lock screen has the keyboard, and must keep it.
         guard !Self.locked else { return heldSince = nil }
         // The Force Quit window opens far below a cover, so go under it while it is there.
-        let forceQuit = Self.forceQuitLevel
+        let forceQuit = Engine.forceQuitLayer(loginLayers(), cover: NSWindow.Level.screenSaver.rawValue)
         let level = forceQuit.map { NSWindow.Level($0 - 1) } ?? .screenSaver
         for c in covers where c.level != level {
             c.level = level
@@ -106,12 +108,10 @@ final class BreakScreen {
         (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
     }
 
-    /// The Force Quit window belongs to loginwindow, which shows nothing else unless the screen is locked.
-    private static var forceQuitLevel: Int? {
+    private static func readLoginLayers() -> [Int] {
         let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
         return all.filter { $0[kCGWindowOwnerName as String] as? String == "loginwindow" }
             .compactMap { $0[kCGWindowLayer as String] as? Int }
-            .filter { $0 < NSWindow.Level.screenSaver.rawValue }.min()
     }
 }
 
