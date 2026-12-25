@@ -579,19 +579,18 @@ extension Engine {
 
     /// When the clock's schedule is in a break, its end. A break after a session then lasts until it.
     public func scheduledBreakEnd(_ now: Date) -> Date? {
-        guard data.on else { return nil }
         let p = schedule.phase(at: now)
-        return p.kind == .rest ? p.end : nil
+        return comes(p) ? p.end : nil
     }
 
     /// The last scheduled break that began during this session and hasn't been taken.
     private func missedBreak(_ now: Date) -> Phase? {
-        guard data.on, let r = run else { return nil }
+        guard let r = run else { return nil }
         let from = max(r.start, r.rested ?? r.start)
         var t = max(from, now - 86400), missed: Phase?
         while t <= now {
             let p = schedule.phase(at: t)
-            if p.kind == .rest, p.start >= r.start, p.start > r.rested ?? .distantPast { missed = p }
+            if comes(p), p.start >= r.start, p.start > r.rested ?? .distantPast { missed = p }
             t = max(p.end, t + 1)
         }
         return missed
@@ -843,6 +842,13 @@ extension Engine {
         data.todo.run!.sits[s].sec += sec
         if over { data.todo.run!.sits[s].over += sec }
         var t = from
+        // The clock's own round goes on during a session.
+        while data.on, t < to {
+            let p = schedule.phase(at: t), end = max(t + 0.001, min(to, p.end))
+            if p.kind == .focus { noteWork(p, end.timeIntervalSince(t)) }
+            t = end
+        }
+        t = from
         while t < to {
             let end = min(to, days.calendar.dateInterval(of: .hour, for: t)!.end)
             let part = end.timeIntervalSince(t), key = days.key(t)

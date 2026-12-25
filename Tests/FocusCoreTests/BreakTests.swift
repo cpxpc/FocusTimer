@@ -62,8 +62,8 @@ final class BreakTests: XCTestCase {
         XCTAssertEqual(e.breakComing(at(9, 27, 30)), at(9, 28))
         XCTAssertNil(e.breakComing(at(9, 28)))
         XCTAssertNil(e.breakComing(at(12, 29, 45)), "already in the last break")
-        e.toggle(at(9, 27, 40))
-        XCTAssertNil(e.breakComing(at(9, 27, 45)), "paused")
+        e.toggle(at(9, 5))
+        XCTAssertNil(e.breakComing(at(9, 27, 45)), "paused early in the round")
         // 25 minutes and no break: one round runs into the next.
         var d = AppData(since: today)
         d.profs[0].brk = 0
@@ -315,5 +315,122 @@ final class BreakTests: XCTestCase {
                 XCTAssertNil(try back(at(9, 31)).breakDue(at(9, 31)))
             }
         }
+    }
+
+    // MARK: While paused
+
+    /// Runs the clock from 09:00, pausing or resuming at each moment.
+    private func clock(_ toggles: Date...) -> Engine {
+        var e = engine(at(9, 0))
+        _ = e.tick(at(9, 0, 1))
+        for t in toggles { e.toggle(t); _ = e.tick(t) }
+        return e
+    }
+
+    func testPausingJustBeforeABreakDoesNotAvoidIt() {
+        var e = clock(at(9, 27))
+        XCTAssertEqual(e.status(at(9, 27)).title, "Break still at 09:28")
+        XCTAssertTrue(e.breakOwed(at(9, 27)))
+        XCTAssertEqual(e.breakComing(at(9, 27, 30)), at(9, 28))
+        XCTAssertNil(e.breakDue(at(9, 27, 59)))
+        XCTAssertEqual(e.tick(at(9, 28)), [Alert(tune: .rest, message: "Break until 09:30")])
+        XCTAssertEqual(e.breakDue(at(9, 28)), DateInterval(start: at(9, 28), end: at(9, 30)))
+        XCTAssertEqual(e.tick(at(9, 29)), [])
+        XCTAssertEqual(e.tick(at(9, 30)), [Alert(tune: .focus, message: "Break's over. The clock is still paused.")])
+        XCTAssertNil(e.breakDue(at(9, 30)))
+        XCTAssertEqual(e.status(at(9, 30)).mode, .paused)
+        XCTAssertFalse(e.breakOwed(at(9, 30)))
+        _ = e.tick(at(9, 59))
+        XCTAssertNil(e.breakDue(at(9, 59)), "nothing was worked in the next round")
+        XCTAssertEqual(focused(e), 27 * 60, accuracy: 0.01)
+    }
+
+    func testHalfTheRoundDecides() {
+        for (minute, comes) in [(5, false), (13, false), (14, true), (20, true)] {
+            let e = clock(at(9, minute))
+            XCTAssertEqual(e.breakDue(at(9, 28)) != nil, comes, "paused at 09:\(minute)")
+            XCTAssertEqual(e.breakComing(at(9, 27, 45)) != nil, comes)
+            XCTAssertEqual(e.breakOwed(at(9, minute)), comes)
+        }
+        XCTAssertNil(engine().breakDue(at(9, 28)), "paused all day")
+        XCTAssertNil(clock(at(9, 20)).breakDue(at(9, 58)), "only the break of that round")
+    }
+
+    func testShortPausesAddUp() {
+        // Worked 09:00–09:05, 09:10–09:15 and 09:20–09:24, or two minutes less.
+        XCTAssertNotNil(clock(at(9, 5), at(9, 10), at(9, 15), at(9, 20), at(9, 24)).breakDue(at(9, 28)))
+        XCTAssertNil(clock(at(9, 5), at(9, 10), at(9, 15), at(9, 20), at(9, 22)).breakDue(at(9, 28)))
+    }
+
+    func testPausingOrResumingDuringABreakKeepsIt() {
+        var e = clock(at(9, 28, 30))
+        XCTAssertEqual(e.breakDue(at(9, 29))?.end, at(9, 30))
+        XCTAssertEqual(e.tick(at(9, 29)), [], "not announced again")
+        XCTAssertEqual(e.tick(at(9, 30)), [Alert(tune: .focus, message: "Break's over. The clock is still paused.")])
+        e = clock(at(9, 27))
+        _ = e.tick(at(9, 28))
+        e.toggle(at(9, 29))
+        XCTAssertEqual(e.breakDue(at(9, 29))?.end, at(9, 30))
+        XCTAssertEqual(e.tick(at(9, 30)), [Alert(tune: .focus, message: "Focus · round 2 of 7")])
+        _ = e.tick(at(9, 35))
+        XCTAssertEqual(focused(e), 32 * 60, accuracy: 0.01)
+        // Started late in the round, so the clock was on when the break began, and paused in it.
+        e = engine(at(9, 25))
+        e.toggle(at(9, 28, 30))
+        XCTAssertNotNil(e.breakDue(at(9, 29)))
+    }
+
+    func testEscAndTheSwitchStillWorkWhilePaused() {
+        var e = clock(at(9, 27))
+        _ = e.tick(at(9, 28))
+        e.leaveBreak(at(9, 28, 10))
+        XCTAssertNil(e.breakDue(at(9, 28, 11)))
+        XCTAssertEqual(e.tick(at(9, 28, 11)), [])
+        XCTAssertEqual(e.tick(at(9, 30)), [])
+        e = clock(at(9, 27))
+        e.setFullBreaks(false)
+        XCTAssertNil(e.breakDue(at(9, 28)))
+        XCTAssertFalse(e.breakOwed(at(9, 27)))
+        XCTAssertEqual(e.tick(at(9, 28)), [])
+    }
+
+    func testSleepAndRelaunchWhilePaused() throws {
+        for asleep in [true, false] {
+            func back(_ t: Date) throws -> Engine {
+                var e = clock(at(9, 27))
+                e = asleep ? e : try reopened(e, t)
+                if asleep {
+                    e.sleep(at(9, 27, 10))
+                    e.wake(t)
+                }
+                _ = e.tick(t)
+                return e
+            }
+            XCTAssertEqual(try back(at(9, 29)).breakDue(at(9, 29))?.end, at(9, 30))
+            XCTAssertNil(try back(at(9, 31)).breakDue(at(9, 31)))
+            XCTAssertNil(try back(at(9, 58)).breakDue(at(9, 58)))
+        }
+    }
+
+    func testAPausedClockOwesTheBreakToATaskSessionToo() {
+        // The session began after the pause, and before the break.
+        var e = engine(at(9, 0), tasks: 2)
+        e.toggle(at(9, 26))
+        XCTAssertTrue(e.startSession(at(9, 27)))
+        e.finishTask(at(9, 32))
+        XCTAssertEqual(e.breakDue(at(9, 32))?.end, at(9, 34))
+        // Work in a session counts towards the round when the clock was on.
+        e = engine(at(9, 0), tasks: 1)
+        XCTAssertTrue(e.startSession(at(9, 1)))
+        for _ in 0..<3 { e.addTime(at(9, 2)) }
+        e.finishTask(at(9, 20))
+        e.toggle(at(9, 21))
+        XCTAssertNotNil(e.breakDue(at(9, 28)))
+        // With the clock off all along, tasks owe nothing.
+        e = engine(tasks: 1)
+        XCTAssertTrue(e.startSession(at(9, 1)))
+        for _ in 0..<3 { e.addTime(at(9, 2)) }
+        e.finishTask(at(9, 25))
+        XCTAssertNil(e.breakDue(at(9, 28)))
     }
 }

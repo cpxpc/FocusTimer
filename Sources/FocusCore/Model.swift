@@ -115,6 +115,12 @@ public struct Span: Codable, Equatable, Sendable {
     public var e: Date
 }
 
+/// The clock's latest focus round, and how much of it was worked. It decides whether a break still comes when paused.
+public struct Round: Codable, Equatable, Sendable {
+    public var s: Date
+    public var sec: Double
+}
+
 /// One day's totals, in seconds.
 public struct DayRecord: Codable, Equatable, Sendable {
     /// Focused.
@@ -162,12 +168,13 @@ public struct AppData: Codable, Equatable, Sendable {
     public var todo = TaskData()
     /// Breaks cover the screen. Nil, as in files from before this setting, means yes.
     public var full: Bool?
+    public var rnd: Round?
     /// Set when the file held task data that could not be read. The rest of the file is still used.
     public private(set) var tasksUnreadable = false
 
     // The page keeps keys it doesn't know, so `todo` survives a trip through it.
     private enum CodingKeys: String, CodingKey {
-        case v, profs, pid, on, last, lend, repay, debt, days, task, snd, range, since, todo, full
+        case v, profs, pid, on, last, lend, repay, debt, days, task, snd, range, since, todo, full, rnd
     }
 
     public init(since: String) { self.since = since }
@@ -194,6 +201,7 @@ public struct AppData: Codable, Equatable, Sendable {
         if ![7, 14, 30].contains(range) { range = 7 }
         since = try c.decodeIfPresent(String.self, forKey: .since) ?? days.keys.min() ?? Days().key(Date())
         full = try? c.decodeIfPresent(Bool.self, forKey: .full)
+        rnd = try? c.decodeIfPresent(Round.self, forKey: .rnd)
         do {
             todo = try c.decodeIfPresent(TaskData.self, forKey: .todo) ?? TaskData()
         } catch {

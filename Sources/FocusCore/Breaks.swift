@@ -15,9 +15,9 @@ extension Engine {
         var due: DateInterval?
         if let r = data.todo.run, let until = r.until {
             if until > now { due = DateInterval(start: min(r.at, now), end: until) }
-        } else if !clockSuspended, data.on, data.lend == nil, data.repay == nil {
+        } else if !clockSuspended, data.lend == nil, data.repay == nil {
             let p = schedule.phase(at: now)
-            if p.kind == .rest { due = DateInterval(start: p.start, end: p.end) }
+            if comes(p) { due = DateInterval(start: p.start, end: p.end) }
         }
         // A break that waited for a task can overlap the scheduled one. Leaving it leaves both.
         if let d = due, let left = leftBreak, d.start < left { return nil }
@@ -26,11 +26,46 @@ extension Engine {
 
     /// When the next scheduled break starts, once that is less than 30 seconds away. Borrowed time ends in one too.
     public func breakComing(_ now: Date) -> Date? {
-        guard fullBreaks, !clockSuspended, data.on, data.repay == nil else { return nil }
+        guard fullBreaks, !clockSuspended, data.repay == nil else { return nil }
         let p = schedule.phase(at: now)
-        guard p.kind == .focus, p.end.timeIntervalSince(now) <= Self.notice,
+        guard p.kind == .focus, data.on || worked(p), p.end.timeIntervalSince(now) <= Self.notice,
               schedule.phase(at: p.end).kind == .rest else { return nil }
         return p.end
+    }
+
+    // MARK: While paused
+
+    /// Counts work in a focus round of the clock.
+    mutating func noteWork(_ p: Phase, _ sec: Double) {
+        if (data.rnd?.s ?? .distantPast) < p.start { data.rnd = Round(s: p.start, sec: 0) }
+        if data.rnd!.s == p.start { data.rnd!.sec += sec }
+    }
+
+    /// At least half of this focus round was worked, so its break comes even if the clock is paused.
+    /// Someone who stopped earlier is left alone.
+    private func worked(_ p: Phase) -> Bool {
+        guard fullBreaks, p.kind == .focus, let r = data.rnd, r.s == p.start else { return false }
+        return r.sec >= p.end.timeIntervalSince(p.start) / 2 - 0.5
+    }
+
+    /// Whether a scheduled break takes place.
+    func comes(_ p: Phase) -> Bool {
+        p.kind == .rest && (data.on || worked(schedule.phase(at: p.start - 1)))
+    }
+
+    /// Pausing in the middle of a break doesn't end it.
+    mutating func keepBreak(_ now: Date) {
+        let p = schedule.phase(at: now)
+        guard p.kind == .rest else { return }
+        let before = schedule.phase(at: p.start - 1)
+        data.rnd = Round(s: before.start, sec: before.end.timeIntervalSince(before.start))
+    }
+
+    /// The clock is paused, but a break is on or still to come in this round.
+    public func breakOwed(_ now: Date) -> Bool {
+        guard !data.on, !clockSuspended else { return false }
+        let p = schedule.phase(at: now)
+        return comes(p) || worked(p) && schedule.phase(at: p.end).kind == .rest
     }
 
     /// The way out for emergencies: uncovers the screen for the rest of this break. The break itself goes on.

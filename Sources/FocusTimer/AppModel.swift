@@ -118,7 +118,7 @@ final class AppModel {
         }
     }
 
-    private var busy: Bool { engine.locked || engine.taskTicking }
+    private var busy: Bool { engine.locked || engine.taskTicking || engine.breakOwed(Date()) }
 
     /// Applies a change, then saves and redraws.
     private func act(_ change: (inout Engine, Date) -> Void) {

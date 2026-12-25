@@ -47,6 +47,8 @@ public struct Engine {
     private var lastKey: String?
     /// The end of a break that was left early.
     var leftBreak: Date?
+    /// The end of the break on screen while the clock is paused.
+    private var pausedBreak: Date?
 
     public init(data: AppData, days: Days = Days()) {
         self.data = data
@@ -121,6 +123,7 @@ public struct Engine {
         data = d
         data.todo = tasks
         data.full = full
+        data.rnd = nil
         leftBreak = nil
         dropSession()
         data.on = false
@@ -139,6 +142,8 @@ public struct Engine {
 
     public mutating func toggle(_ now: Date) {
         settle(now)
+        if data.on { keepBreak(now) }
+        pausedBreak = data.on ? scheduledBreakEnd(now) : nil
         data.on.toggle()
         if data.on { lastKey = schedule.phase(at: now).key } else { data.lend = nil }
     }
@@ -201,6 +206,17 @@ public struct Engine {
                 ? Alert(tune: .done, message: "Time debt paid back.")
                 : Alert(tune: .focus, message: "Focus hours are starting, so payback stopped."))
         }
+        if !data.on, lastKey != nil {
+            if let b = breakDue(now) {
+                if pausedBreak != b.end { alerts.append(Alert(tune: .rest, message: "Break until \(days.clock(b.end))")) }
+                pausedBreak = b.end
+            } else if let end = pausedBreak, now >= end {
+                if end != leftBreak, now.timeIntervalSince(end) < 60 {
+                    alerts.append(Alert(tune: .focus, message: "Break's over. The clock is still paused."))
+                }
+                pausedBreak = nil
+            }
+        }
         let key = data.on ? p.key : "paused"
         if let lastKey, key != lastKey, data.on {
             switch p.kind {
@@ -239,6 +255,7 @@ public struct Engine {
                     data.debt += Self.lendRate * sec
                 } else {
                     rec.f += sec
+                    noteWork(p, sec)
                     rec.h[days.calendar.component(.hour, from: t)] += sec
                 }
             }
@@ -283,6 +300,7 @@ public struct Engine {
             s.headline = data.days.isEmpty ? "Ready" : "Paused"
             s.title = p.window.map { "Focus hours until \(days.clock($0.end))" }
                 ?? p.next.map { "Next focus \(days.when($0, now: now))" } ?? "No focus hours"
+            if p.kind == .focus, breakOwed(now) { s.title = "Break still at \(days.clock(p.end))" }
         } else if p.kind == .focus {
             count(.focus, "Focus", from: p.start, to: p.end)
         } else if p.kind == .rest {
