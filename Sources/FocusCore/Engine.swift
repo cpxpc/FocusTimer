@@ -3,7 +3,8 @@ import Foundation
 public enum Tune: Sendable { case focus, rest, done, start }
 
 public struct Alert: Equatable, Sendable {
-    public var tune: Tune
+    /// Nil makes no sound.
+    public var tune: Tune?
     public var message: String
 }
 
@@ -30,6 +31,8 @@ public struct DayStat: Identifiable, Equatable, Sendable {
     public var id: String
     public var label: String
     public var focus, planned, lent, repaid: Double
+    /// The part of `focus` spent in task sessions.
+    public var tasks: Double
     public var hours: [Double]
 }
 
@@ -38,10 +41,14 @@ public struct Engine {
     /// Lent focus time is owed back at this rate.
     public static let lendRate = 1.5
 
-    public private(set) var data: AppData
+    public internal(set) var data: AppData
     public private(set) var schedule: Schedule
     public private(set) var days: Days
     private var lastKey: String?
+    /// The end of a break that was left early.
+    var leftBreak: Date?
+    /// The end of the break on screen while the clock is paused.
+    private var pausedBreak: Date?
 
     public init(data: AppData, days: Days = Days()) {
         self.data = data
@@ -108,7 +115,17 @@ public struct Engine {
 
     /// Replaces everything with imported data, paused.
     public mutating func load(_ d: AppData, now: Date) {
+        // A file without tasks, such as the web page's, leaves the tasks here alone.
+        let kept = d.todo == TaskData() ? data.todo : nil
+        if kept != nil { dropSession() }
+        let tasks = kept == nil ? d.todo : data.todo
+        let full = d.full ?? data.full
         data = d
+        data.todo = tasks
+        data.full = full
+        data.rnd = nil
+        leftBreak = nil
+        dropSession()
         data.on = false
         data.lend = nil
         data.repay = nil
@@ -125,6 +142,8 @@ public struct Engine {
 
     public mutating func toggle(_ now: Date) {
         settle(now)
+        if data.on { keepBreak(now) }
+        pausedBreak = data.on ? scheduledBreakEnd(now) : nil
         data.on.toggle()
         if data.on { lastKey = schedule.phase(at: now).key } else { data.lend = nil }
     }
@@ -158,20 +177,24 @@ public struct Engine {
     }
 
     private func canLend(_ p: Phase, _ t: Date) -> Bool {
-        data.on && p.kind == .focus && data.lend == nil && data.repay == nil && p.end.timeIntervalSince(t) >= 60
+        !clockSuspended && data.on && p.kind == .focus && data.lend == nil && data.repay == nil && p.end.timeIntervalSince(t) >= 60
     }
 
     private func canRepay(_ p: Phase) -> Bool {
-        data.debt >= 1 && data.repay == nil && data.lend == nil && p.kind == .off && p.next != nil
+        !clockSuspended && data.debt >= 1 && data.repay == nil && data.lend == nil && p.kind == .off && p.next != nil
     }
 
     // MARK: Time
 
     /// Accounts for time up to `now` and reports what changed.
     public mutating func tick(_ now: Date) -> [Alert] {
+        var alerts = advanceTasks(now).map { [$0] } ?? []
         settle(now)
+        guard !clockSuspended else {
+            lastKey = nil // The clock carries on without announcing what it missed.
+            return alerts
+        }
         let p = schedule.phase(at: now)
-        var alerts: [Alert] = []
         if let l = data.lend, now >= l.e {
             data.lend = nil
             alerts.append(Alert(tune: .focus, message: "Back to focus."))
@@ -182,6 +205,17 @@ public struct Engine {
             alerts.append(data.debt <= 0
                 ? Alert(tune: .done, message: "Time debt paid back.")
                 : Alert(tune: .focus, message: "Focus hours are starting, so payback stopped."))
+        }
+        if !data.on, lastKey != nil {
+            if let b = breakDue(now) {
+                if pausedBreak != b.end { alerts.append(Alert(tune: .rest, message: "Break until \(days.clock(b.end))")) }
+                pausedBreak = b.end
+            } else if let end = pausedBreak, now >= end {
+                if end != leftBreak, now.timeIntervalSince(end) < 60 {
+                    alerts.append(Alert(tune: .focus, message: "Break's over. The clock is still paused."))
+                }
+                pausedBreak = nil
+            }
         }
         let key = data.on ? p.key : "paused"
         if let lastKey, key != lastKey, data.on {
@@ -198,10 +232,10 @@ public struct Engine {
 
     /// Credits the time since the last call to focus, lent or repaid totals.
     /// Splits at every phase change and hour, so long gaps (sleep, a quit app) land in the right place.
-    private mutating func settle(_ now: Date) {
+    mutating func settle(_ now: Date) {
         var t = data.last ?? now
         data.last = now
-        guard now > t, data.on || data.repay != nil else { return }
+        guard !clockSuspended, now > t, data.on || data.repay != nil else { return }
         t = max(t, now - 40 * 86400)
         var touched: [String: Date] = [:]
         while t < now {
@@ -221,6 +255,7 @@ public struct Engine {
                     data.debt += Self.lendRate * sec
                 } else {
                     rec.f += sec
+                    noteWork(p, sec)
                     rec.h[days.calendar.component(.hour, from: t)] += sec
                 }
             }
@@ -265,6 +300,7 @@ public struct Engine {
             s.headline = data.days.isEmpty ? "Ready" : "Paused"
             s.title = p.window.map { "Focus hours until \(days.clock($0.end))" }
                 ?? p.next.map { "Next focus \(days.when($0, now: now))" } ?? "No focus hours"
+            if p.kind == .focus, breakOwed(now) { s.title = "Break still at \(days.clock(p.end))" }
         } else if p.kind == .focus {
             count(.focus, "Focus", from: p.start, to: p.end)
         } else if p.kind == .rest {
@@ -295,7 +331,7 @@ public struct Engine {
             let r = data.days[key] ?? DayRecord()
             let c = days.calendar.dateComponents([.month, .day], from: date)
             return DayStat(id: key, label: back == 0 ? "Today" : "\(c.month!)/\(c.day!)",
-                           focus: r.f, planned: plan(key, date), lent: r.l, repaid: r.r, hours: r.h)
+                           focus: r.f, planned: plan(key, date), lent: r.l, repaid: r.r, tasks: r.k ?? 0, hours: r.h)
         }
     }
 

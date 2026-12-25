@@ -138,7 +138,8 @@ struct PopoverView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            NowView(size: 200)
+            ModeSwitch()
+            if model.mode == .tasks { TaskPanel() } else { NowView(size: 200).padding(.top, 8) }
             HStack {
                 Button("Open", action: openWindow)
                 Spacer()
@@ -146,7 +147,7 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color.quiet)
         }
-        .padding(.horizontal, 20).padding(.top, 28).padding(.bottom, 16)
+        .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 16)
         .frame(width: 280)
     }
 }

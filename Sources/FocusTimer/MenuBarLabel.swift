@@ -33,8 +33,38 @@ enum MenuBarIcon: Equatable {
 }
 
 /// What the menu bar shows. Minutes are enough until the last one; ticking seconds pull the eye.
-func menuBarLabel(for s: Status) -> (icon: MenuBarIcon, text: String?) {
-    let left = s.remaining > 60 ? "\(Int((Double(s.remaining) / 60).rounded(.up)))m" : "\(s.remaining)s"
+func menuBarLabel(for s: Status) -> MenuBarLabel {
+    let (icon, text) = iconAndText(for: s)
+    return MenuBarLabel(icon: icon, text: text, title: s.title)
+}
+
+/// A task session shows the current task only.
+func menuBarLabel(for s: TaskStatus) -> MenuBarLabel {
+    let steps = Int((s.fraction * Double(MenuBarIcon.steps)).rounded(.up))
+    let title = [s.title, s.task].compactMap { $0 }.joined(separator: ": ")
+    if s.resting { return MenuBarLabel(icon: .symbol("cup.and.saucer"), text: short(s.remaining), title: title) }
+    switch s.state {
+    case .plan, .over, .rest: return MenuBarLabel(icon: .ring(steps: 0, dashed: false), text: nil, title: title)
+    case .running, .between: return MenuBarLabel(icon: .ring(steps: steps, dashed: false), text: short(s.remaining), title: title)
+    case .timesUp:
+        let over = s.over < 60 ? "+\(s.over)s" : "+\(s.over / 60)m"
+        return MenuBarLabel(icon: .ring(steps: steps, dashed: true), text: over, title: title)
+    case .paused, .noAnswer: return MenuBarLabel(icon: .symbol("pause"), text: nil, title: title)
+    }
+}
+
+struct MenuBarLabel: Equatable {
+    var icon: MenuBarIcon
+    var text: String?
+    var title: String
+}
+
+private func short(_ seconds: Int) -> String {
+    seconds > 60 ? "\(Int((Double(seconds) / 60).rounded(.up)))m" : "\(seconds)s"
+}
+
+private func iconAndText(for s: Status) -> (icon: MenuBarIcon, text: String?) {
+    let left = short(s.remaining)
     let steps = Int((s.fraction * Double(MenuBarIcon.steps)).rounded(.up))
     switch s.mode {
     case .focus, .repaying: return (.ring(steps: steps, dashed: false), left)
