@@ -281,6 +281,28 @@ final class BreakTests: XCTestCase {
         XCTAssertNil(e.breakDue(at(9, 30)))
     }
 
+    func testOnlyTheForceQuitWindowLowersACover() {
+        func layer(_ l: [Int]) -> Int? { Engine.forceQuitLayer(l, cover: 1000) }
+        XCTAssertNil(layer([]))
+        XCTAssertNil(layer([0]), "loginwindow's own window among the normal ones")
+        XCTAssertNil(layer([-2_147_483_625]), "its window at the wallpaper, seen on a real Mac")
+        XCTAssertNil(layer([-2_147_483_628, -1, 0, 3]))
+        XCTAssertNil(layer([1000, 2_147_483_628]), "the lock screen is above")
+        XCTAssertEqual(layer([996]), 996)
+        XCTAssertEqual(layer([0, 996, 996]), 996, "both at once")
+        XCTAssertEqual(layer([8]), 8)
+    }
+
+    func testAMinuteOfFocusAndAMinuteOfBreak() {
+        var e = engine()
+        e.saveProfile(Profile(id: e.newProfileID, name: "Short", focus: 1, brk: 1, sess: [Session("09:00", "12:00")]), at(8, 50))
+        e.toggle(at(9, 0))
+        XCTAssertEqual(e.breakComing(at(9, 0, 30)), at(9, 1))
+        XCTAssertEqual(e.breakDue(at(9, 1)), DateInterval(start: at(9, 1), end: at(9, 2)))
+        XCTAssertNil(e.breakDue(at(9, 2)))
+        XCTAssertNotNil(e.breakDue(at(9, 3)))
+    }
+
     func testLeavingIsForOneBreakOnly() {
         var e = engine(at(9, 0))
         e.leaveBreak(at(9, 20))

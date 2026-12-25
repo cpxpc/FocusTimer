@@ -73,6 +73,13 @@ extension Engine {
         if let b = breakDue(now) { leftBreak = b.end }
     }
 
+    /// The layer of the Force Quit window, given those of loginwindow's windows on screen. A cover goes just under it.
+    /// loginwindow can also have a window among the normal ones or down at the wallpaper. Going under that would hide
+    /// the cover behind every app, so only layers from modal panels (8) up count: normal and floating windows stay covered.
+    public static func forceQuitLayer(_ layers: [Int], cover: Int) -> Int? {
+        layers.filter { $0 >= 8 && $0 < cover }.min()
+    }
+
     public func breakStatus(_ b: DateInterval, _ now: Date) -> Status {
         let left = max(0, Int(b.end.timeIntervalSince(now).rounded(.up)))
         return Status(mode: .rest, remaining: left, fraction: min(1, Double(left) / max(1, b.duration)),
