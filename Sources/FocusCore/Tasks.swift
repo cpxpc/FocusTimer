@@ -99,7 +99,7 @@ public struct CameUp: Codable, Equatable, Sendable {
 public struct Shortcut: Codable, Equatable, Sendable {
     public var key: Int
     public var mods: Int
-    /// How it is shown, such as ⌥Space.
+    /// How it is shown, such as ⌃⌥N.
     public var name: String
 
     public init(key: Int, mods: Int, name: String) { (self.key, self.mods, self.name) = (key, mods, name) }
@@ -123,9 +123,11 @@ public struct TaskSettings: Codable, Equatable, Sendable {
     /// Minutes over before a task is parked.
     public var over = 5
     /// Something came up.
-    public var cameUp = Shortcut(key: 49, mods: 0x800, name: "⌥Space")
+    public var cameUp = Shortcut(key: 45, mods: 0x1800, name: "⌃⌥N")
     /// Done, or start the next task. Only while a session runs.
     public var done = Shortcut(key: 36, mods: 0x1800, name: "⌃⌥Return")
+    /// Missing in files from when ⌥Space, which launchers often take, was the default for `cameUp`.
+    private var keys: Int? = 2
 
     public init() {}
 
@@ -137,6 +139,10 @@ public struct TaskSettings: Codable, Equatable, Sendable {
         over = try c.decodeIfPresent(Int.self, forKey: .over) ?? over
         cameUp = try c.decodeIfPresent(Shortcut.self, forKey: .cameUp)?.checked ?? cameUp
         done = try c.decodeIfPresent(Shortcut.self, forKey: .done)?.checked ?? done
+        // Only the old default moves, and only once, so ⌥Space can still be chosen.
+        let new = TaskSettings().cameUp
+        if try c.decodeIfPresent(Int.self, forKey: .keys) == nil, cameUp.key == 49, cameUp.mods == 0x800,
+           done.key != new.key || done.mods != new.mods { cameUp = new }
     }
 
     var clamped: TaskSettings {

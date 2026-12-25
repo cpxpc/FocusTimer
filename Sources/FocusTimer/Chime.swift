@@ -1,16 +1,41 @@
 import AVFoundation
+import CoreAudio
 import FocusCore
 
 /// The web page's chimes, synthesised the same way.
 @MainActor
 final class Chime {
     private var players: [Tune: AVAudioPlayer] = [:]
+    /// The last alert, in case it went to headphones nobody was wearing.
+    private var last: (tune: Tune, at: Date)?
+
+    init() {
+        var output = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &output, .main) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.outputChanged() }
+        }
+    }
 
     func play(_ tune: Tune) {
+        last = tune == .start ? nil : (tune, Date())
+        sound(tune)
+    }
+
+    private func sound(_ tune: Tune) {
         let p = players[tune] ?? (try? AVAudioPlayer(data: Self.wav(tune)))
         players[tune] = p
         p?.currentTime = 0
         p?.play()
+    }
+
+    /// Playing to AirPods that aren't in use makes macOS move the sound to the speakers a few seconds later, when
+    /// the chime is nearly over. So an alert that just played is played once more where the sound goes now.
+    func outputChanged(_ now: Date = Date()) {
+        guard let l = last, now.timeIntervalSince(l.at) < 5 else { return }
+        last = nil
+        // The new output takes a moment to start.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.sound(l.tune) }
     }
 
     private typealias Note = (hz: Double, at: Double, length: Double)

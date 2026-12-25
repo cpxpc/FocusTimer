@@ -535,7 +535,12 @@ final class TaskTests: XCTestCase {
         }
         let old = try read(["minutes": 15, "most": 4, "over": 5])
         XCTAssertEqual(old.minutes, 15)
-        XCTAssertEqual(old.cameUp.name, "⌥Space")
+        XCTAssertEqual(old.cameUp.name, "⌃⌥N")
+        let space: [String: Any] = ["key": 49, "mods": 0x800, "name": "⌥Space"]
+        XCTAssertEqual(try read(["cameUp": space]).cameUp.name, "⌃⌥N", "the old default moves to the new one")
+        XCTAssertEqual(try read(["cameUp": space, "keys": 2]).cameUp.name, "⌥Space", "unless it was chosen since")
+        XCTAssertEqual(try read(["cameUp": space, "done": ["key": 45, "mods": 0x1800, "name": "⌃⌥N"]]).cameUp.name, "⌥Space",
+                       "or the new one is taken by the other shortcut")
         XCTAssertEqual(old.done.name, "⌃⌥Return")
         let keep: [String: Any] = ["key": 17, "mods": 0x1100, "name": "⌃⌘T"]
         XCTAssertEqual(try read(["cameUp": keep]).cameUp, Shortcut(key: 17, mods: 0x1100, name: "⌃⌘T"))
