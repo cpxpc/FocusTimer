@@ -85,7 +85,7 @@ struct TaskPage: View {
         let state = model.tasks.state
         VStack(spacing: 20) {
             if state == .over {
-                TaskSummary(size: 320)
+                TaskSummary(size: 320, showsLevel: true)
             } else {
                 TaskDial(status: model.tasks, size: state == .plan ? 200 : 320)
                 TaskName(size: 19)
@@ -207,6 +207,8 @@ private struct TaskActions: View {
 private struct TaskSummary: View {
     @Environment(AppModel.self) private var model
     let size: CGFloat
+    /// A new level is mentioned in the window only. The popover stays small.
+    var showsLevel = false
 
     var body: some View {
         let _ = model.statsVersion
@@ -216,6 +218,9 @@ private struct TaskSummary: View {
             Text(model.tasks.headline).font(.system(size: size * 0.23, weight: .thin)).foregroundStyle(Color.ink)
             Text("Session over. You planned \(Format.duration(Double(planned) * 60)).")
                 .font(.system(size: 13)).foregroundStyle(Color.quiet)
+            if showsLevel, let l = e.newLevel {
+                Text("Level \(l.number), \(l.name)").font(.system(size: 13, weight: .medium)).foregroundStyle(Color.ink)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 line("Done", sits.filter { $0.out == .done })
                 line("Parked", sits.filter { $0.out == .parked })

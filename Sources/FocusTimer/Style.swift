@@ -16,6 +16,7 @@ extension Color {
     static let quiet = Color(light: 0x6E6E73, dark: 0x98989D)
     static let focus = Color(light: 0xF2590D, dark: 0xFF6B21)
     static let rest = Color(light: 0x2A9D8F, dark: 0x4DB6A9)
+    static let restSoft = rest.opacity(0.65)
     static let hairline = ink.opacity(0.1)
     /// Time on tasks in Insights, next to the clock's full accent.
     static let tasks = focus.opacity(0.56)

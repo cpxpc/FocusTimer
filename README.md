@@ -10,7 +10,7 @@ A quiet focus timer for macOS that lives in your menu bar.
 - **Breaks you take.** A full-screen break with no skip button, with 30 seconds' notice. Pausing just before one doesn't avoid it, and during a task session it waits for the current task to end. Turn it off in Settings.
 - **Menu bar status.** A ring that empties as the round goes by, with the minutes left beside it.
 - **Borrow time.** Take a longer break now and pay it back later at 1.5×.
-- **Insights.** Focused time against the plan, the hours you focus best, and how long tasks really take.
+- **Insights.** Focused time against the plan, the hours you focus best, and how long tasks really take. Finished tasks earn points towards five levels, which never go down.
 - **Your data stays on your Mac.** It is a JSON file, with import and export.
 
 ## Install
@@ -36,7 +36,7 @@ swift test
 
 | Path | What it holds |
 |---|---|
-| `Sources/FocusCore` | Schedules, rounds, borrowing, task sessions, breaks and statistics. No UI. |
+| `Sources/FocusCore` | Schedules, rounds, borrowing, task sessions, breaks, levels and statistics. No UI. |
 | `Sources/FocusTimer` | The menu bar item, window and views. |
 | `Tests/FocusCoreTests` | Engine and task tests, and parity tests against the original web page. |
 | `Focus timer.html` | The web page this app grew from. The parity tests run its code, so keep it here. |

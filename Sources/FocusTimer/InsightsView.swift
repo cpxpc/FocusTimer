@@ -30,6 +30,10 @@ struct InsightsView: View {
                 PlanChart(days: days)
             }
             if focused > 0 { HoursChart(average: hours(days)) }
+            if usesTasks {
+                LevelBlock(points: e.finishedTasks.reduce(0) { $0 + $1.points }, started: !e.finishedTasks.isEmpty,
+                           shown: e.finishedTasks(model.range, now: now), today: e.finishedTasks(1, now: now).count)
+            }
             if focused > 0, usesTasks { TaskTimes(stats: stats) }
             if ups.parked + ups.now > 0 { CameUpLine(parked: ups.parked, now: ups.now) }
             if days.contains(where: { $0.lent > 0 || $0.repaid > 0 }) { DebtChart(days: days) }
