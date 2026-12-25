@@ -208,9 +208,10 @@ final class AppModel {
 
     private func ending(_ change: (inout Engine, Date) -> Void) {
         act(change)
-        if tasks.state == .over { play(.done) }
+        if tasks.resting { play(.rest) } else if tasks.state == .over { play(.done) }
+        if engine.breakDue(Date()) != nil { return } // The screen says so.
         // Pressed from another app: the next task is about to start.
-        if tasks.state == .between, !inFront() { ask("\(tasks.title): \(tasks.task ?? "")") }
+        if tasks.state == .between, !inFront() { ask("\(tasks.title)\(tasks.resting ? ". Next" : ""): \(tasks.task ?? "")") }
     }
 
     private func ask(_ message: String) {

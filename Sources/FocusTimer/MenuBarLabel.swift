@@ -42,14 +42,14 @@ func menuBarLabel(for s: Status) -> MenuBarLabel {
 func menuBarLabel(for s: TaskStatus) -> MenuBarLabel {
     let steps = Int((s.fraction * Double(MenuBarIcon.steps)).rounded(.up))
     let title = [s.title, s.task].compactMap { $0 }.joined(separator: ": ")
+    if s.resting { return MenuBarLabel(icon: .symbol("cup.and.saucer"), text: short(s.remaining), title: title) }
     switch s.state {
-    case .plan, .over: return MenuBarLabel(icon: .ring(steps: 0, dashed: false), text: nil, title: title)
+    case .plan, .over, .rest: return MenuBarLabel(icon: .ring(steps: 0, dashed: false), text: nil, title: title)
     case .running, .between: return MenuBarLabel(icon: .ring(steps: steps, dashed: false), text: short(s.remaining), title: title)
     case .timesUp:
         let over = s.over < 60 ? "+\(s.over)s" : "+\(s.over / 60)m"
         return MenuBarLabel(icon: .ring(steps: steps, dashed: true), text: over, title: title)
     case .paused, .noAnswer: return MenuBarLabel(icon: .symbol("pause"), text: nil, title: title)
-    case .rest: return MenuBarLabel(icon: .symbol("cup.and.saucer"), text: short(s.remaining), title: title)
     }
 }
 

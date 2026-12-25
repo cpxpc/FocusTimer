@@ -81,11 +81,181 @@ final class BreakTests: XCTestCase {
         var paused = e
         paused.pauseTask(at(9, 28))
         XCTAssertNil(paused.breakDue(at(9, 28, 30)), "a paused session is still a session")
-        var late = e
+        _ = e.tick(at(9, 29))
         e.finishTask(at(9, 29))
-        XCTAssertEqual(e.breakDue(at(9, 29))?.end, at(9, 30), "what is left of it")
-        late.finishTask(at(9, 30))
-        XCTAssertNil(late.breakDue(at(9, 30)), "it has passed")
+        XCTAssertEqual(e.breakDue(at(9, 29)), DateInterval(start: at(9, 29), end: at(9, 31)), "all of it, after the last task too")
+        XCTAssertEqual(e.tick(at(9, 31)), [Alert(tune: .focus, message: "Break's over.")])
+        XCTAssertNil(e.breakDue(at(9, 31)))
+        XCTAssertNotNil(e.breakDue(at(9, 58)), "the next one is on time")
+    }
+
+    /// A and B of 10 minutes, with A started at 09:20 and the scheduled break at 09:28.
+    private func session() -> Engine {
+        var e = engine(at(9, 0), tasks: 2)
+        XCTAssertTrue(e.startSession(at(9, 20)))
+        return e
+    }
+
+    private func focused(_ e: Engine) -> Double { e.data.days[today]?.f ?? 0 }
+
+    func testADueBreakComesBetweenTasksAndTheSessionGoesOn() {
+        for park in [false, true] {
+            var e = session()
+            _ = e.tick(at(9, 29))
+            if park { e.parkTask(at(9, 29)) } else { e.finishTask(at(9, 29)) }
+            XCTAssertEqual(e.breakDue(at(9, 29)), DateInterval(start: at(9, 29), end: at(9, 31)))
+            let s = e.taskStatus(at(9, 30))
+            XCTAssertEqual([s.headline, s.title, s.task], ["01:00", "Break until 09:31", "B"])
+            XCTAssertTrue(s.resting && e.taskSessionLive && e.taskTicking)
+            XCTAssertEqual(e.tick(at(9, 30)), [])
+            XCTAssertEqual(e.tick(at(9, 31)), [Alert(tune: .focus, message: "Break's over. Next: B")])
+            XCTAssertNil(e.breakDue(at(9, 31)))
+            XCTAssertEqual(e.taskStatus(at(9, 31)).title, "Next in 8")
+            XCTAssertEqual(e.tick(at(9, 31, 8)), [Alert(tune: .focus, message: "Now: B")])
+            XCTAssertEqual(focused(e), 29 * 60, accuracy: 0.01, "neither the break nor the gap counts")
+            XCTAssertEqual(e.taskStatus(at(9, 31, 8)).headline, "10:00")
+            e.finishTask(at(9, 35))
+            XCTAssertNil(e.breakDue(at(9, 35)), "it has been taken")
+            XCTAssertEqual(e.taskStatus(at(9, 35)).state, .over)
+        }
+    }
+
+    func testNoBreakBetweenTasksUnlessOneIsDue() {
+        var e = session()
+        e.finishTask(at(9, 27))
+        XCTAssertNil(e.breakDue(at(9, 27)))
+        XCTAssertEqual(e.taskStatus(at(9, 27)).title, "Next in 8")
+        e = engine(tasks: 2)
+        XCTAssertTrue(e.startSession(at(9, 20)))
+        e.finishTask(at(9, 29))
+        XCTAssertNil(e.breakDue(at(9, 29)), "the clock is off")
+    }
+
+    func testABreakThatComesDueInTheGapIsTakenThere() {
+        var e = session()
+        _ = e.tick(at(9, 27, 55))
+        e.finishTask(at(9, 27, 55))
+        XCTAssertEqual(e.tick(at(9, 28, 1)), [])
+        XCTAssertEqual(e.tick(at(9, 28, 3)), [Alert(tune: .rest, message: "Break until 09:30")])
+        XCTAssertEqual(e.breakDue(at(9, 28, 3))?.end, at(9, 30, 3))
+        XCTAssertEqual(e.tick(at(9, 30, 3)), [Alert(tune: .focus, message: "Break's over. Next: B")])
+        XCTAssertEqual(e.tick(at(9, 30, 11)), [Alert(tune: .focus, message: "Now: B")])
+        // A break that ends seconds before the next one runs on into it.
+        e = session()
+        for _ in 0..<12 { e.addTime(at(9, 21)) }
+        e.finishTask(at(9, 55, 55))
+        XCTAssertEqual(e.breakDue(at(9, 55, 55))?.end, at(10, 0))
+    }
+
+    func testOneBreakHoweverManyWereMissed() {
+        var e = session()
+        for _ in 0..<12 { e.addTime(at(9, 21)) }
+        e.finishTask(at(10, 10))
+        XCTAssertEqual(e.breakDue(at(10, 10))?.end, at(10, 12))
+        _ = e.tick(at(10, 12))
+        _ = e.tick(at(10, 12, 8))
+        e.finishTask(at(10, 15))
+        XCTAssertNil(e.breakDue(at(10, 15)))
+    }
+
+    func testABreakThatMeetsTheNextOneCoversBoth() {
+        var e = session()
+        for _ in 0..<12 { e.addTime(at(9, 21)) }
+        e.finishTask(at(9, 57))
+        XCTAssertEqual(e.breakDue(at(9, 57))?.end, at(10, 0))
+        _ = e.tick(at(10, 0))
+        _ = e.tick(at(10, 0, 8))
+        e.finishTask(at(10, 5))
+        XCTAssertNil(e.breakDue(at(10, 5)))
+    }
+
+    func testTheBreakWaitsForAnAnswer() {
+        var e = session()
+        _ = e.tick(at(9, 31))
+        XCTAssertNil(e.breakDue(at(9, 31)), "time is up, but the task hasn't ended")
+        _ = e.tick(at(9, 36))
+        XCTAssertEqual(e.taskStatus(at(9, 36)).state, .noAnswer)
+        XCTAssertNil(e.breakDue(at(9, 36)), "it would hide the question")
+        var on = e
+        on.stillOnIt(at(9, 37))
+        XCTAssertNil(on.breakDue(at(9, 37)))
+        XCTAssertEqual(focused(on), 37 * 60, accuracy: 0.01)
+        e.parkTask(at(9, 37))
+        XCTAssertEqual(e.breakDue(at(9, 37))?.end, at(9, 39))
+    }
+
+    func testALongEnoughPauseIsTheBreak() {
+        for (minutes, due) in [(1, true), (2, false)] {
+            var e = session()
+            e.pauseTask(at(9, 28, 30))
+            e.resumeTask(at(9, 28 + minutes, 30))
+            e.finishTask(at(9, 33))
+            XCTAssertEqual(e.breakDue(at(9, 33)) != nil, due)
+            e = session()
+            e.pauseTask(at(9, 28, 30))
+            e.finishTask(at(9, 28 + minutes, 30))
+            XCTAssertEqual(e.breakDue(at(9, 28 + minutes, 30)) != nil, due)
+        }
+    }
+
+    func testDoingSomethingNowDoesNotStartTheBreak() {
+        var e = session()
+        XCTAssertTrue(e.doNow("Call", minutes: 5, at(9, 29)))
+        XCTAssertNil(e.breakDue(at(9, 29)))
+        e.finishTask(at(9, 31))
+        XCTAssertEqual(e.breakDue(at(9, 31))?.end, at(9, 33))
+        XCTAssertEqual(e.taskStatus(at(9, 31)).task, "A")
+    }
+
+    func testEndingTheSessionGivesTheBreakThatIsDue() {
+        var e = session()
+        e.endSession(at(9, 29))
+        XCTAssertEqual(e.breakDue(at(9, 29))?.end, at(9, 31))
+        e.leaveBreak(at(9, 29, 10))
+        e.planNext(at(9, 29, 20))
+        XCTAssertNil(e.breakDue(at(9, 29, 20)), "the scheduled one it overlaps was left with it")
+        XCTAssertNotNil(e.breakDue(at(9, 58)))
+    }
+
+    func testLeavingABreakBetweenTasksKeepsTheSession() {
+        var e = session()
+        e.finishTask(at(9, 29))
+        e.leaveBreak(at(9, 29, 5))
+        XCTAssertNil(e.breakDue(at(9, 29, 6)))
+        XCTAssertTrue(e.taskStatus(at(9, 29, 6)).resting)
+        e.resumeTask(at(9, 30))
+        XCTAssertEqual(e.taskStatus(at(9, 30)).title, "Focus until 09:40")
+        e.finishTask(at(9, 35))
+        XCTAssertNil(e.breakDue(at(9, 35)))
+    }
+
+    func testTheSwitchOnlyUncoversTheScreen() {
+        var e = session()
+        e.setFullBreaks(false)
+        e.finishTask(at(9, 29))
+        XCTAssertNil(e.breakDue(at(9, 29)))
+        XCTAssertEqual(e.taskStatus(at(9, 29)).title, "Break until 09:31")
+    }
+
+    func testSleepAndRelaunchInABreakBetweenTasks() throws {
+        var e = session()
+        e.finishTask(at(9, 29))
+        _ = e.tick(at(9, 29, 10))
+        for asleep in [true, false] {
+            func back(_ t: Date) throws -> Engine {
+                var r = asleep ? e : try reopened(e, t)
+                if asleep {
+                    r.sleep(at(9, 29, 10))
+                    r.wake(t)
+                }
+                _ = r.tick(t)
+                return r
+            }
+            XCTAssertEqual(try back(at(9, 30)).breakDue(at(9, 30))?.end, at(9, 31))
+            let late = try back(at(9, 50))
+            XCTAssertNil(late.breakDue(at(9, 50)))
+            XCTAssertEqual(late.taskStatus(at(9, 50)).state, .paused, "nothing starts with nobody there")
+        }
     }
 
     func testTheBreakAfterASession() {

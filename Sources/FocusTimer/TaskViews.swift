@@ -39,10 +39,10 @@ struct TaskDial: View {
         ZStack {
             Circle().stroke(Color.hairline, lineWidth: width / 2)
             switch s.state {
+            case _ where s.resting: arc(0, s.fraction, .rest)
             case .timesUp: dashed(s.fraction, .ink)
             case .paused where s.arcs.isEmpty: dashed(s.fraction, .ink)
             case .noAnswer: dashed(1, .quiet)
-            case .rest: arc(0, s.fraction, .rest)
             default:
                 ForEach(Array(s.arcs.enumerated()), id: \.offset) { i, part in
                     let from = s.arcs[..<i].reduce(0, +)

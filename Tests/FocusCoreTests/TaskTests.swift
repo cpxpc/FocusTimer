@@ -325,13 +325,13 @@ final class TaskTests: XCTestCase {
         XCTAssertEqual(e.tick(at(9, 28)), [], "the scheduled break waits")
         e.finishTask(at(9, 29))
         XCTAssertEqual(focus(e), 29 * 60, accuracy: 0.01)
-        XCTAssertEqual(e.scheduledBreakEnd(at(9, 29)), at(9, 30))
-        e.startBreak(at(9, 29))
-        XCTAssertEqual(e.taskStatus(at(9, 29)).title, "Break until 09:30")
-        XCTAssertEqual(e.tick(at(9, 30)), [Alert(tune: .focus, message: "Break's over.")])
-        XCTAssertNil(e.data.todo.run)
+        XCTAssertEqual(e.taskStatus(at(9, 29)).title, "Break until 09:31")
+        XCTAssertTrue(e.clockSuspended)
+        XCTAssertEqual(e.tick(at(9, 31)), [Alert(tune: .focus, message: "Break's over.")])
+        XCTAssertEqual(e.taskStatus(at(9, 31)).state, .over, "how the session went, after the break")
+        XCTAssertFalse(e.clockSuspended)
         _ = e.tick(at(9, 40))
-        XCTAssertEqual(focus(e), 39 * 60, accuracy: 0.01, "the clock carries on")
+        XCTAssertEqual(focus(e), 38 * 60, accuracy: 0.01, "the clock carries on")
         XCTAssertEqual(e.data.days[today]!.k!, 9 * 60, accuracy: 0.01)
     }
 
@@ -685,7 +685,8 @@ final class TaskTests: XCTestCase {
     func testRandomSessionsAddUp() throws {
         var rng = Seeded(state: 7)
         for round in 0..<150 {
-            var often = engine(4), rarely = often, t = at(22, 0)
+            var often = engine(4), rarely = often, t = at(round % 4 == 0 ? 9 : 22, 0)
+            let first = t
             if round % 2 == 0 { often.toggle(t); rarely.toggle(t) }
             for _ in 0..<40 {
                 let next = t + Double(Int.random(in: 1...400, using: &rng))
@@ -728,7 +729,7 @@ final class TaskTests: XCTestCase {
                 let recorded = a.todo.log.reduce(0) { $0 + $1.sec }
                     + (a.todo.run?.sits.filter { $0.out == nil }.reduce(0) { $0 + $1.sec } ?? 0)
                 XCTAssertEqual(onTasks, recorded, accuracy: 0.1, "round \(round) action \(action)")
-                XCTAssertLessThanOrEqual(total(a), t.timeIntervalSince(at(22, 0)) + 0.1)
+                XCTAssertLessThanOrEqual(total(a), t.timeIntervalSince(first) + 0.1)
                 for r in a.days.values { XCTAssertEqual(r.h.reduce(0, +), r.f, accuracy: 0.1) }
             }
         }

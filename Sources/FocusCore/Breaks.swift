@@ -9,17 +9,19 @@ extension Engine {
     public var fullBreaks: Bool { data.full ?? true }
     public mutating func setFullBreaks(_ on: Bool) { data.full = on }
 
-    /// The break that covers the screen now, if any. A scheduled one waits for a task session to end.
+    /// The break that covers the screen now, if any. During a task session, a scheduled one waits for the current task to end.
     public func breakDue(_ now: Date) -> DateInterval? {
         guard fullBreaks else { return nil }
         var due: DateInterval?
-        if let r = data.todo.run, r.state == .rest {
-            if let until = r.until, until > now { due = DateInterval(start: min(r.at, now), end: until) }
+        if let r = data.todo.run, let until = r.until {
+            if until > now { due = DateInterval(start: min(r.at, now), end: until) }
         } else if !clockSuspended, data.on, data.lend == nil, data.repay == nil {
             let p = schedule.phase(at: now)
             if p.kind == .rest { due = DateInterval(start: p.start, end: p.end) }
         }
-        return due?.end == leftBreak ? nil : due
+        // A break that waited for a task can overlap the scheduled one. Leaving it leaves both.
+        if let d = due, let left = leftBreak, d.start < left { return nil }
+        return due
     }
 
     /// When the next scheduled break starts, once that is less than 30 seconds away. Borrowed time ends in one too.

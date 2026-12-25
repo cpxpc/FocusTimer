@@ -73,12 +73,15 @@ public struct TaskRun: Codable, Equatable, Sendable {
     public var parked: Date?
     /// The Mac went to sleep without an answer, so time since `at` isn't work.
     public var asleep = false
+    /// When a break ends. Between tasks and once the session is over, it is a scheduled one that had to wait.
     public var until: Date?
+    /// Scheduled breaks up to this moment have been taken, or slept or paused through.
+    public var rested: Date?
 
     fileprivate var checked: TaskRun? {
         var r = self
         r.sits = sits.compactMap(\.checked)
-        guard r.sits.count == sits.count, [at, start, parked, until].allSatisfy(Sane.date),
+        guard r.sits.count == sits.count, [at, start, parked, until, rested].allSatisfy(Sane.date),
               pending.allSatisfy({ Sane.date($0.s) && Sane.date($0.e) && $0.e.timeIntervalSince($0.s) < 86400 }),
               // A break lasts minutes, or as long as a scheduled one, which is at most a day.
               until.map({ $0.timeIntervalSince(at) <= 86400 }) ?? true else { return nil }
@@ -205,6 +208,8 @@ public struct TaskStatus: Equatable, Sendable {
     public var fraction = 0.0
     /// Parts of the ring from 12 o'clock on. Outside planning, the current task is the last.
     public var arcs: [Double] = []
+    /// On a break, also when tasks are still to come.
+    public var resting = false
     /// Whole minutes that "Still on it" would add to the total. Nil when it can't be used.
     public var stillAdds: Int?
 }
@@ -287,11 +292,11 @@ extension Engine {
     public var taskSessionLive: Bool { run.map { $0.state != .over && $0.state != .rest } ?? false }
 
     /// The clock earns nothing during a session or its break, or minutes would count twice.
-    public var clockSuspended: Bool { run.map { $0.state != .over } ?? false }
+    public var clockSuspended: Bool { run.map { $0.state != .over || $0.until != nil } ?? false }
 
     /// Time is passing in a session or its break, so the app should keep awake and save.
     public var taskTicking: Bool {
-        run.map { [.running, .timesUp, .between, .rest].contains($0.state) } ?? false
+        run.map { [.running, .timesUp, .between, .rest].contains($0.state) || $0.until != nil } ?? false
     }
 
     /// Small tasks that came up in the session on screen.
@@ -564,6 +569,7 @@ extension Engine {
     public mutating func endSession(_ now: Date) {
         _ = advanceTasks(now)
         guard taskSessionLive, run!.state != .noAnswer else { return }
+        restedInPause(now)
         countPending(now)
         let open = run!.sits.indices.filter { run!.sits[$0].out == nil }
         for i in open { log(i, .unfinished, now) }
@@ -578,8 +584,37 @@ extension Engine {
         return p.kind == .rest ? p.end : nil
     }
 
+    /// The last scheduled break that began during this session and hasn't been taken.
+    private func missedBreak(_ now: Date) -> Phase? {
+        guard data.on, let r = run else { return nil }
+        let from = max(r.start, r.rested ?? r.start)
+        var t = max(from, now - 86400), missed: Phase?
+        while t <= now {
+            let p = schedule.phase(at: t)
+            if p.kind == .rest, p.start >= r.start, p.start > r.rested ?? .distantPast { missed = p }
+            t = max(p.end, t + 1)
+        }
+        return missed
+    }
+
+    /// A pause at least as long as the break that was due did its job.
+    private mutating func restedInPause(_ now: Date) {
+        guard let r = run, r.state == .paused, let p = missedBreak(now),
+              now.timeIntervalSince(r.at) >= p.end.timeIntervalSince(p.start) else { return }
+        data.todo.run!.rested = now
+    }
+
+    /// Gives a break that came due while a task ran: its full length from now, and one for any number missed.
+    /// It lasts longer if it would end inside the next scheduled one, or right before it.
+    private mutating func takeBreak(_ now: Date) {
+        guard let p = missedBreak(now) else { return }
+        let end = now + p.end.timeIntervalSince(p.start)
+        data.todo.run!.until = scheduledBreakEnd(end) ?? scheduledBreakEnd(end + Self.gap) ?? end
+        data.todo.run!.rested = run!.until
+    }
+
     public mutating func startBreak(_ now: Date) {
-        guard run?.state == .over else { return }
+        guard run?.state == .over, run!.until == nil else { return }
         settle(now)
         enter(.rest, now)
         // One that would end inside a scheduled break lasts until that is over, too.
@@ -643,7 +678,8 @@ extension Engine {
         _ = advanceTasks(now)
         guard let r = run else { return }
         switch r.state {
-        case .running, .between: enter(.paused, now)
+        case .running: enter(.paused, now)
+        case .between where r.until == nil: enter(.paused, now)
         case .timesUp:
             data.todo.run!.pending.append(Span(s: r.at, e: now))
             enter(.paused, now)
@@ -672,11 +708,13 @@ extension Engine {
     private mutating func enter(_ s: TaskRun.State, _ now: Date) {
         data.todo.run!.state = s
         data.todo.run!.at = now
+        data.todo.run!.until = nil
     }
 
     /// Runs the current task. One paused while over time is still over time.
     private mutating func begin(_ now: Date) {
         guard let i = current else { return }
+        restedInPause(now)
         if run!.sits[i].start == nil { data.todo.run!.sits[i].start = now }
         data.todo.run!.parked = nil
         data.todo.run!.asleep = false
@@ -687,6 +725,7 @@ extension Engine {
     private mutating func close(_ out: Sitting.Outcome, _ now: Date) {
         _ = advanceTasks(now)
         guard let i = current, let state = run?.state, state != .between else { return }
+        restedInPause(now)
         // Without an answer, the time since the limit was not confirmed as work.
         if state == .noAnswer { data.todo.run!.pending = [] } else { countPending(now) }
         let id = run!.sits[i].task
@@ -694,7 +733,9 @@ extension Engine {
         if out == .done { data.todo.list.removeAll { $0.id == id } } else { toTop([id]) }
         data.todo.run!.parked = nil
         data.todo.run!.asleep = false
-        if current == nil { sessionOver(now) } else { enter(.between, now) }
+        guard current != nil else { return sessionOver(now) }
+        enter(.between, now)
+        takeBreak(now)
     }
 
     private mutating func log(_ i: Int, _ out: Sitting.Outcome, _ now: Date) {
@@ -705,7 +746,8 @@ extension Engine {
 
     private mutating func sessionOver(_ now: Date) {
         enter(.over, now)
-        data.last = now // The clock picks up from here.
+        takeBreak(now)
+        data.last = now // The clock picks up from here, or from the end of the break.
     }
 
     /// Ends a session that came with imported data. Its tasks are still in the list.
@@ -722,6 +764,15 @@ extension Engine {
         while let r = run {
             if now < r.at { data.todo.run!.at = now } // The system clock was set back.
             let at = min(r.at, now)
+            if r.state != .rest, let until = r.until {
+                guard now >= until else { return alert }
+                data.todo.run!.until = nil
+                data.todo.run!.at = until // The next task starts after the usual gap.
+                let next = currentItem.map { " Next: \(data.todo.list[$0].name)" } ?? ""
+                alert = Alert(tune: .focus, message: "Break's over." + next)
+                if r.state == .over { data.last = until }
+                continue
+            }
             switch r.state {
             case .running:
                 guard let i = currentItem else { return alert }
@@ -747,6 +798,12 @@ extension Engine {
                 guard now - 5 <= due else {
                     enter(.paused, now)
                     return alert
+                }
+                enter(.between, due)
+                takeBreak(due) // One may have come due in the gap.
+                if let until = run!.until {
+                    alert = Alert(tune: .rest, message: "Break until \(days.clock(until))")
+                    continue
                 }
                 begin(due)
                 if let i = currentItem { alert = Alert(tune: .focus, message: "Now: \(data.todo.list[i].name)") }
@@ -882,6 +939,7 @@ extension Engine {
             s.state = .between
             left(t?.left ?? 0, of: t?.limit ?? 0)
             let wait = max(0, Int((r.at + Self.gap).timeIntervalSince(now).rounded(.up)))
+            if r.until != nil { break }
             s.title = "\(r.sits[current!].start == nil ? "Next" : "Back") in \(wait)"
         case .over:
             s.state = .over
@@ -889,9 +947,15 @@ extension Engine {
             s.title = "Session over"
         case .rest:
             s.state = .rest
+        }
+        if r.state == .rest || r.until != nil {
+            // How the session went is shown after the break.
+            if r.state == .over { s.state = .rest }
             let until = r.until ?? r.at
+            s.resting = true
             left(until.timeIntervalSince(now), of: until.timeIntervalSince(r.at))
             s.title = "Break until \(days.clock(until))"
+            return s
         }
         if let i = current, r.pending.isEmpty, [.running, .paused, .between].contains(r.state) {
             // Later tasks lie nearest 12 o'clock, so the ring empties back towards them.
